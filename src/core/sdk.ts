@@ -241,6 +241,46 @@ export type PreInitDecision =
   | { method: 'updateConsent'; consent: TrackingConsent }
   | { method: 'wipeData' };
 
+/**
+ * Privacy decisions made on an instance whose SDK key was refused (BACKLOG
+ * D619). Such an instance stores nothing under its placeholder key, but a
+ * privacy decision is never lost: it is kept here for this page and, best
+ * effort, in one key-independent localStorage entry for the next page, and
+ * the next instance with a valid key applies it as a decision made before
+ * init - as Android's pre-init recorder and the async snippet's queue do.
+ */
+const REFUSED_DECISIONS_STORAGE_KEY = 'jry_refused_privacy_decisions';
+let refusedDecisions: PreInitDecision[] = [];
+
+function recordRefusedDecision(decision: PreInitDecision): void {
+  refusedDecisions.push(decision);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(REFUSED_DECISIONS_STORAGE_KEY, JSON.stringify(refusedDecisions));
+    }
+  } catch {
+    // Memory still holds it for this page.
+  }
+}
+
+/** The decisions recorded by refused instances, once: the caller applies them. */
+function takeRefusedDecisions(): PreInitDecision[] {
+  let taken = refusedDecisions;
+  refusedDecisions = [];
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (!taken.length) {
+        const stored = JSON.parse(localStorage.getItem(REFUSED_DECISIONS_STORAGE_KEY) || '[]');
+        if (Array.isArray(stored)) taken = stored.filter((d: any) => d && typeof d.method === 'string');
+      }
+      localStorage.removeItem(REFUSED_DECISIONS_STORAGE_KEY);
+    }
+  } catch {
+    // Nothing stored, or storage unavailable: memory only.
+  }
+  return taken;
+}
+
 export class JoryioSDK {
   private static instance: JoryioSDK | null = null;
 
@@ -291,6 +331,14 @@ export class JoryioSDK {
   private isOptedOut: boolean = false;
   /** The SDK key was missing or malformed: an inert instance (see the constructor). */
   private disabled: boolean = false;
+  /**
+   * The SDK key was refused (missing, malformed, or a mobile app's key):
+   * BACKLOG D619. Stricter than `disabled`, which an editor preview frame also
+   * sets: a refused instance keeps its storage in memory only and its id
+   * getters answer what iOS answers before its SDK starts - `getAnonymousId()`
+   * '' and `getUserId()` null.
+   */
+  private keyRefused: boolean = false;
   /** Consent pending: collect locally, send nothing until it is granted. */
   private consentPending: boolean = false;
   private userOptedOut: boolean = false;
@@ -356,6 +404,7 @@ export class JoryioSDK {
       // eslint-disable-next-line no-console -- the logger is silent by default and this is the reason nothing works
       console.error(`[Joryio] SDK not started: ${keyProblem}. Calls on this instance are ignored.`);
       this.disabled = true;
+      this.keyRefused = true;
     } else if (editorFrame()) {
       // The page editor's Mobile view (a frame in the editor tab): a preview, not a visit - nothing is sent or applied.
       this.disabled = true;
@@ -374,7 +423,8 @@ export class JoryioSDK {
     this.logger.info(`Initializing Joryio SDK v${SDK_VERSION}`);
 
     // Initialize core components
-    this.storage = new StorageManager(this.config.sdkKey, this.logger);
+    // Memory only for a refused key (D619): nothing is written to localStorage.
+    this.storage = new StorageManager(this.config.sdkKey, this.logger, this.keyRefused);
 
     // --- Privacy state -------------------------------------------------
     // Two independent switches (contract item 24): the app's consent banner
@@ -718,7 +768,10 @@ export class JoryioSDK {
     // Decisions made before init (the snippet's queue) take effect NOW,
     // before anything below can send under the state they replace.
     PRE_INIT_BASELINE.set(this, { optedOut: this.userOptedOut, consent: this.trackingConsent });
-    for (const decision of preInit || []) this.applyPreInitDecision(decision);
+    // Decisions made on an instance whose key was refused come first (D619):
+    // they were made before this one existed.
+    const decisions = [...(this.keyRefused ? [] : takeRefusedDecisions()), ...(preInit || [])];
+    for (const decision of decisions) this.applyPreInitDecision(decision);
 
     this.recomputePrivacy();
     if (this.isOptedOut) {
@@ -2693,6 +2746,10 @@ export class JoryioSDK {
    * optOut(). The same split Android and iOS make.
    */
   async wipeData(): Promise<void> {
+    if (this.keyRefused) {
+      recordRefusedDecision({ method: 'wipeData' });
+      return;
+    }
     if (!this.isInitialized) {
       this.logger.error('SDK not initialized');
       return;
@@ -3062,6 +3119,12 @@ export class JoryioSDK {
    * not lift it - only optIn() does.
    */
   optOut(): void {
+    // A refused key (D619): recorded for the next instance with a valid key.
+    if (this.keyRefused) {
+      this.userOptedOut = true;
+      recordRefusedDecision({ method: 'optOut' });
+      return;
+    }
     if (!this.isInitialized) {
       this.logger.error('SDK not initialized');
       return;
@@ -3086,6 +3149,11 @@ export class JoryioSDK {
    * consent - a denied consent stays denied until updateConsent('granted').
    */
   optIn(): void {
+    if (this.keyRefused) {
+      this.userOptedOut = false;
+      recordRefusedDecision({ method: 'optIn' });
+      return;
+    }
     if (!this.isInitialized) {
       this.logger.error('SDK not initialized');
       return;
@@ -3119,12 +3187,19 @@ export class JoryioSDK {
    * the consent banner says.
    */
   updateConsent(consent: TrackingConsent): void {
-    if (!this.isInitialized) {
+    if (!this.isInitialized && !this.keyRefused) {
       this.logger.error('SDK not initialized');
       return;
     }
     if (consent !== 'granted' && consent !== 'denied' && consent !== 'pending') {
       this.logger.error(`updateConsent expects 'granted', 'denied' or 'pending', got ${String(consent)}`);
+      return;
+    }
+    if (this.keyRefused) {
+      // Recorded for the next instance with a valid key (D619); 'pending'
+      // never reopens a denial there either (storeConsent).
+      if (!(consent === 'pending' && this.trackingConsent === 'denied')) this.trackingConsent = consent;
+      recordRefusedDecision({ method: 'updateConsent', consent });
       return;
     }
     this.trackingConsent = this.storeConsent(consent);
@@ -3308,7 +3383,8 @@ export class JoryioSDK {
   /**
    * Get the current anonymous ID.
    *
-   * Always present: generated on first init and persisted in localStorage under
+   * Present once the SDK has started ('' on an instance whose SDK key was
+   * refused, which stores nothing): generated on first init and persisted in localStorage under
    * `jry_<hash(sdkKey)>_anonymous_id`. Stable across calls for the life of the
    * anonymous visitor; `reset()` (logout) regenerates it. This is the exact
    * `anonymousId` attached to every event `track()` sends, so it's the right id
@@ -3320,6 +3396,8 @@ export class JoryioSDK {
    * or from inside `ready(cb)`.
    */
   getAnonymousId(): string {
+    // '' after a refused SDK key, as iOS answers before its SDK starts (D619).
+    if (this.keyRefused) return '';
     return this.identity ? this.identity.getAnonymousId() : '';
   }
 
@@ -3329,6 +3407,7 @@ export class JoryioSDK {
    * after load (on the instance or inside `ready(cb)`).
    */
   getUserId(): string | null {
+    if (this.keyRefused) return null;
     return this.identity ? this.identity.getUserId() : null;
   }
 
@@ -3388,6 +3467,7 @@ export class JoryioSDK {
    * Get current user identity
    */
   getIdentity() {
+    if (this.keyRefused) return { userId: null, anonymousId: '', attributes: {} };
     return this.identity.getIdentity();
   }
 
@@ -3395,6 +3475,11 @@ export class JoryioSDK {
    * Get current session info
    */
   getSessionInfo() {
+    // No session after a refused SDK key: '' and now, as iOS answers (D619).
+    if (this.keyRefused) {
+      const now = Date.now();
+      return { sessionId: '', sessionStart: now, lastActivity: now, isNewSession: false };
+    }
     return this.session.getSessionInfo();
   }
 

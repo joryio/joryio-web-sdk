@@ -5,9 +5,41 @@
 import { StorageManager } from './storage';
 import { Logger } from '../utils/logger';
 import { utf8Length } from './network';
+import { generateUUID } from '../utils/uuid';
 
 export const QUEUE_KEY = 'event_queue';
 export const INFLIGHT_KEY = 'event_queue_inflight';
+/**
+ * Which tab holds which stored events (Scan 9, finding 5): `{ [tabId]: { at,
+ * ids } }`. Every tab of a site shares QUEUE_KEY / INFLIGHT_KEY. Each tab used
+ * to write its own in-memory queue over them, so a second tab's unsent events
+ * vanished from storage (lost if that tab then closed), and a newly opened tab
+ * loaded - and sent again - events another live tab was still sending. Now a
+ * tab writes its events MERGED with the others', and only takes over stored
+ * events no live tab claims: those of a tab that navigated away (it releases
+ * its claim at pagehide) or died (its claim is not refreshed for leaseMs).
+ */
+export const OWNERS_KEY = 'event_queue_owners';
+/**
+ * How long a claim lasts without being refreshed. Above the 1-minute timer
+ * clamp browsers apply to background tabs, so a live tab in the background
+ * keeps its events.
+ */
+const MIN_CLAIM_LEASE_MS = 3 * 60 * 1000;
+
+interface QueueClaim {
+  at: number;
+  ids: string[];
+}
+
+function isStoredEvent(e: unknown): e is QueuedEvent {
+  return !!e && typeof e === 'object' && typeof (e as QueuedEvent).eventId === 'string';
+}
+
+function timeOf(e: QueuedEvent): number {
+  const t = typeof e.timestamp === 'number' ? e.timestamp : Date.parse(e.timestamp);
+  return Number.isFinite(t) ? t : 0;
+}
 export const PENDING_IDENTIFY_KEY = 'pending_identify';
 /**
  * Fallback cap when the SDK passes nothing. The REAL cap is `maxQueueSize` from
@@ -168,6 +200,12 @@ export class QueueManager {
    * nothing of it comes back to the queue.
    */
   private clearedInflightCallback: ((delivered: QueuedEvent[]) => void) | null = null;
+  /** This tab, for OWNERS_KEY. One per page view. */
+  private readonly tabId = generateUUID();
+  /** The ids this tab last stored as its own (queued or in flight). */
+  private claimedIds = new Set<string>();
+  /** See MIN_CLAIM_LEASE_MS. */
+  private readonly leaseMs: number;
 
   constructor(
     storage: StorageManager,
@@ -186,25 +224,13 @@ export class QueueManager {
     // A cap below 1 would drop every event on enqueue; treat it as "default".
     this.maxQueueSize = maxQueueSize > 0 ? Math.floor(maxQueueSize) : DEFAULT_MAX_QUEUE_SIZE;
     this.retryBackoffMs = retryBackoffMs > 0 ? retryBackoffMs : 1000;
+    this.leaseMs = Math.max(MIN_CLAIM_LEASE_MS, 3 * (flushInterval > 0 ? flushInterval : 0));
 
     // Load persisted queue and recover any in-flight events from a previous
-    // page load that was interrupted (e.g., OAuth redirect canceled the XHR).
+    // page load that was interrupted (e.g., OAuth redirect canceled the XHR) -
+    // but not the events another open tab is still sending (Scan 9, finding 5).
     if (this.persistQueue) {
-      const inflight = this.storage.get<QueuedEvent[]>(INFLIGHT_KEY) || [];
-      const queued = this.storage.get<QueuedEvent[]>(QUEUE_KEY) || [];
-      // Put recovered in-flight events first (they were enqueued earlier)
-      this.queue = [...inflight, ...queued];
-      if (inflight.length > 0) {
-        this.storage.remove(INFLIGHT_KEY);
-        this.logger.debug(`Recovered ${inflight.length} in-flight events from previous page`);
-      }
-      if (this.queue.length > this.maxQueueSize) {
-        this.queue = this.queue.slice(-this.maxQueueSize);
-      }
-      if (this.queue.length > 0) {
-        this.logger.debug(`Loaded ${this.queue.length} events from storage`);
-        this.persistQueueToStorage();
-      }
+      this.adoptOrphans();
 
       // Recover pending identify from a previous page load (e.g., identify flush
       // was interrupted by OAuth redirect or page navigation after signup)
@@ -333,6 +359,8 @@ export class QueueManager {
     }
 
     this.flushTimer = setInterval(() => {
+      // Keep this tab's claim alive, and take over what a closed tab left.
+      this.refreshClaim();
       // flush() handles its own errors, but say so explicitly: an unhandled
       // rejection from an SDK fires the HOST page's onunhandledrejection and
       // lands in their monitoring as if their app had failed.
@@ -489,8 +517,7 @@ export class QueueManager {
     // the middle of a split lost every one of them.
     this.inflightEvents = waiting.length ? [...batch, ...waiting] : batch;
     if (this.persistQueue) {
-      this.persistQueueToStorage();
-      this.persistInflightToStorage();
+      this.persistQueueToStorage(); // both keys (persistMerged)
     }
     let outcome: FlushOutcome;
     try {
@@ -500,7 +527,8 @@ export class QueueManager {
       outcome = { status: 'retry' };
     }
     this.inflightEvents = [];
-    if (this.persistQueue) this.storage.remove(INFLIGHT_KEY);
+    // Merged, never a blind remove: another tab's in-flight record shares the key.
+    if (this.persistQueue) this.persistInflightToStorage();
     return outcome;
   }
 
@@ -745,10 +773,126 @@ export class QueueManager {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
+    this.persistMerged();
+  }
+
+  /**
+   * Store this tab's queued and in-flight events MERGED with what other tabs
+   * stored (Scan 9, finding 5) - both keys together, so an event moving
+   * between them is never stored twice or dropped by one write. A stored
+   * event is kept unless this tab claimed it and no longer holds it (sent,
+   * refused, handed off). This tab's claim is then updated to what it holds.
+   */
+  private persistMerged(): void {
+    if (!this.persistQueue) return;
     try {
-      this.storage.set(QUEUE_KEY, this.queue);
+      const mine = new Set<string>();
+      for (const e of this.queue) mine.add(e.eventId);
+      for (const e of this.inflightEvents) mine.add(e.eventId);
+      const foreign = (key: string) =>
+        (this.storage.get<unknown[]>(key) || []).filter(
+          (e): e is QueuedEvent => isStoredEvent(e) && !mine.has(e.eventId) && !this.claimedIds.has(e.eventId),
+        );
+      const otherQueued = foreign(QUEUE_KEY);
+      const otherInflight = foreign(INFLIGHT_KEY);
+      this.storage.set(QUEUE_KEY, [...otherQueued, ...this.queue]);
+      const inflight = [...otherInflight, ...this.inflightEvents];
+      if (inflight.length > 0) this.storage.set(INFLIGHT_KEY, inflight);
+      else this.storage.remove(INFLIGHT_KEY);
+      this.claimedIds = mine;
+      this.writeClaim(true);
     } catch (error) {
       this.logger.error('Failed to persist queue to storage:', error);
+    }
+  }
+
+  private readOwners(): Record<string, QueueClaim> {
+    const owners = this.storage.get<Record<string, QueueClaim>>(OWNERS_KEY);
+    return owners && typeof owners === 'object' && !Array.isArray(owners) ? owners : {};
+  }
+
+  /** Record (or, holding nothing / released, drop) this tab's claim; prune expired ones. */
+  private writeClaim(keep: boolean): void {
+    const owners = this.readOwners();
+    const now = Date.now();
+    for (const id of Object.keys(owners)) {
+      const c = owners[id];
+      if (!c || typeof c.at !== 'number' || now - c.at > this.leaseMs) delete owners[id];
+    }
+    if (keep && this.claimedIds.size > 0) owners[this.tabId] = { at: now, ids: [...this.claimedIds] };
+    else delete owners[this.tabId];
+    if (Object.keys(owners).length > 0) this.storage.set(OWNERS_KEY, owners);
+    else this.storage.remove(OWNERS_KEY);
+  }
+
+  /**
+   * Take over stored events no live tab claims: left by a tab that navigated
+   * away or was closed, or by an earlier page view. They are older than
+   * anything this tab queued, so they go first.
+   */
+  private adoptOrphans(): void {
+    if (!this.persistQueue || this.isFlushing) return;
+    try {
+      const owners = this.readOwners();
+      const now = Date.now();
+      const claimedElsewhere = new Set<string>();
+      for (const [id, c] of Object.entries(owners)) {
+        if (id === this.tabId || !c || typeof c.at !== 'number' || now - c.at > this.leaseMs) continue;
+        for (const eventId of Array.isArray(c.ids) ? c.ids : []) claimedElsewhere.add(eventId);
+      }
+      const held = new Set<string>([...this.queue, ...this.inflightEvents].map((e) => e.eventId));
+      const seen = new Set<string>();
+      // In-flight first: they were enqueued earlier.
+      const stored = [
+        ...(this.storage.get<unknown[]>(INFLIGHT_KEY) || []),
+        ...(this.storage.get<unknown[]>(QUEUE_KEY) || []),
+      ];
+      const orphans = stored.filter((e): e is QueuedEvent => {
+        if (!isStoredEvent(e) || seen.has(e.eventId)) return false;
+        seen.add(e.eventId);
+        return !held.has(e.eventId) && !claimedElsewhere.has(e.eventId) && !this.claimedIds.has(e.eventId);
+      });
+      if (orphans.length === 0) return;
+      // Stable by time: a list from one tab is already in order.
+      const ordered = orphans
+        .map((e, i) => ({ e, i }))
+        .sort((a, b) => timeOf(a.e) - timeOf(b.e) || a.i - b.i)
+        .map((x) => x.e);
+      this.queue.unshift(...ordered);
+      if (this.queue.length > this.maxQueueSize) {
+        this.queue = this.queue.slice(-this.maxQueueSize);
+      }
+      this.logger.debug(`Recovered ${orphans.length} stored event(s) no open tab was sending`);
+      this.persistQueueToStorage();
+    } catch (error) {
+      this.logger.error('Failed to recover stored events:', error);
+    }
+  }
+
+  /** Timer tick: refresh this tab's claim, then take over what a closed tab left. */
+  private refreshClaim(): void {
+    if (!this.persistQueue) return;
+    try {
+      if (this.claimedIds.size > 0) this.writeClaim(true);
+    } catch (error) {
+      this.logger.debug('Could not refresh the queue claim:', error);
+    }
+    this.adoptOrphans();
+  }
+
+  /**
+   * The page is going away (pagehide): store what this tab still holds and
+   * give up its claim, so the next page - or another open tab - sends it at
+   * once instead of after the lease. A page restored from the back/forward
+   * cache claims its events again at its next write.
+   */
+  releaseClaim(): void {
+    if (!this.persistQueue) return;
+    try {
+      this.persistQueueToStorage();
+      this.writeClaim(false);
+    } catch (error) {
+      this.logger.debug('Could not release the queue claim:', error);
     }
   }
 
@@ -793,15 +937,8 @@ export class QueueManager {
    * Persist in-flight events to storage so they survive page navigation
    */
   private persistInflightToStorage(): void {
-    try {
-      if (this.inflightEvents.length > 0) {
-        this.storage.set(INFLIGHT_KEY, this.inflightEvents);
-      } else {
-        this.storage.remove(INFLIGHT_KEY);
-      }
-    } catch (error) {
-      this.logger.error('Failed to persist in-flight events to storage:', error);
-    }
+    // Both keys are written together (persistMerged).
+    this.persistMerged();
   }
 
   /**
@@ -845,8 +982,7 @@ export class QueueManager {
     this.inflightEvents = this.inflightEvents.filter((e) => !ids.has(e.eventId));
     if (identify) this.removeIdentify(identify);
     if (this.persistQueue) {
-      this.persistQueueToStorage();
-      this.persistInflightToStorage();
+      this.persistQueueToStorage(); // both keys (persistMerged)
     }
   }
 
@@ -874,7 +1010,11 @@ export class QueueManager {
       this.storage.remove(QUEUE_KEY);
       this.storage.remove(INFLIGHT_KEY);
       this.storage.remove(PENDING_IDENTIFY_KEY);
+      // A withdrawal (opt-out, denied consent, wipeData) is the whole
+      // browser's: every tab's stored events go, and with them every claim.
+      this.storage.remove(OWNERS_KEY);
     }
+    this.claimedIds = new Set();
     this.pendingIdentifies = [];
     this.logger.debug('Queue cleared');
   }
@@ -890,5 +1030,8 @@ export class QueueManager {
       this.logger.debug('Flushing remaining events before destroy');
       await this.flush();
     }
+    // Nothing of this instance will send again: what it left stored is for
+    // the next instance or tab, now rather than after the lease.
+    this.releaseClaim();
   }
 }

@@ -169,12 +169,14 @@ let calls: RecordedRequest[];
 const serves = () => calls.filter((c) => c.path === '/api/v1/in-app/placements');
 const tracks = () => calls.filter((c) => c.path === '/api/v1/in-app/track').map((c) => c.body);
 
-function make(opts: { consent?: PlacementConsent | null; allowHtml?: boolean; responder?: Responder } = {}) {
+function make(opts: { consent?: PlacementConsent | null; allowHtml?: boolean; allowScripts?: boolean; declared?: () => string[] | null; responder?: Responder } = {}) {
   calls = installFetch(opts.responder || (() => answer({ home_hero: hero() })));
   const consent = 'consent' in opts ? opts.consent! : 'granted';
   return new PlacementManager('https://api.example/api', 'jry_sdk_web_test', identity, session, logger, {
     consent: () => consent,
     allowHtml: () => opts.allowHtml === true,
+    allowScripts: () => opts.allowScripts === true,
+    ...(opts.declared ? { declaredCapabilities: opts.declared } : {}),
   });
 }
 
@@ -364,6 +366,84 @@ describe('placements: consent', () => {
   });
 });
 
+describe('placements: trackPlacementVisibility (an item the app draws itself, D500)', () => {
+  const target = () => ({ markDisplayed: jest.fn() }) as any;
+
+  it('marks the item displayed once half of the element was in view for the dwell', async () => {
+    const m = make();
+    const el = new FakeEl('div');
+    const item = target();
+    m.trackPlacementVisibility(item, el as any);
+    view(el, PLACEMENT_VIEWABLE_FRACTION);
+    await jest.advanceTimersByTimeAsync(IN_APP_DISPLAY_DWELL_MS - 1);
+    expect(item.markDisplayed).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(item.markDisplayed).toHaveBeenCalledTimes(1);
+  });
+
+  it('scrolled away before the dwell: nothing; back in view: the dwell starts again', async () => {
+    const m = make();
+    const el = new FakeEl('div');
+    const item = target();
+    m.trackPlacementVisibility(item, el as any);
+    view(el, 0.6);
+    await jest.advanceTimersByTimeAsync(IN_APP_DISPLAY_DWELL_MS - 100);
+    view(el, 0.4);
+    await jest.advanceTimersByTimeAsync(IN_APP_DISPLAY_DWELL_MS * 2);
+    expect(item.markDisplayed).not.toHaveBeenCalled();
+    view(el, 1);
+    await jest.advanceTimersByTimeAsync(IN_APP_DISPLAY_DWELL_MS);
+    expect(item.markDisplayed).toHaveBeenCalledTimes(1);
+  });
+
+  it('in view twice: reported once', async () => {
+    const m = make();
+    const el = new FakeEl('div');
+    const item = target();
+    m.trackPlacementVisibility(item, el as any);
+    view(el, 1);
+    await jest.advanceTimersByTimeAsync(IN_APP_DISPLAY_DWELL_MS);
+    view(el, 0);
+    view(el, 1);
+    await jest.advanceTimersByTimeAsync(IN_APP_DISPLAY_DWELL_MS * 3);
+    expect(item.markDisplayed).toHaveBeenCalledTimes(1);
+  });
+
+  it('pauses while the page is hidden, and cancel() stops it', async () => {
+    const m = make();
+    const a = new FakeEl('div');
+    const b = new FakeEl('div');
+    const first = target();
+    const second = target();
+    m.trackPlacementVisibility(first, a as any);
+    const sub = m.trackPlacementVisibility(second, b as any);
+    view(a, 1);
+    view(b, 1);
+    (document as any).visibilityState = 'hidden';
+    docListeners.get('visibilitychange')!();
+    await jest.advanceTimersByTimeAsync(IN_APP_DISPLAY_DWELL_MS * 3);
+    expect(first.markDisplayed).not.toHaveBeenCalled();
+    sub.cancel();
+    (document as any).visibilityState = 'visible';
+    docListeners.get('visibilitychange')!();
+    await jest.advanceTimersByTimeAsync(IN_APP_DISPLAY_DWELL_MS);
+    expect(first.markDisplayed).toHaveBeenCalledTimes(1);
+    expect(second.markDisplayed).not.toHaveBeenCalled();
+  });
+
+  it("reports a real item through the SDK's own report (in_app.displayed with its delivery token)", async () => {
+    const m = make();
+    const p = m.getPlacements(['home_hero']);
+    await flush();
+    const placements = await p;
+    const el = new FakeEl('div');
+    m.trackPlacementVisibility(placements.home_hero.items[0], el as any);
+    view(el, 1);
+    await jest.advanceTimersByTimeAsync(IN_APP_DISPLAY_DWELL_MS);
+    expect(tracks()).toEqual([expect.objectContaining({ campaignId: 'camp-1', deliveryToken: 'tok-1', action: 'displayed' })]);
+  });
+});
+
 describe('placements: drawing and viewability', () => {
   const insert = async (m: PlacementManager, el: FakeEl = new FakeEl('div')) => {
     m.insertPlacement('home_hero', el as any);
@@ -502,10 +582,36 @@ describe('placements: drawing and viewability', () => {
     const on = make({ allowHtml: true, responder: () => answer({ home_hero: hero({ items: [html] }) }) });
     const el2 = await insert(on);
     const frame = el2.find((e) => e.tagName === 'IFRAME')!;
-    expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin allow-popups');
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox');
+    // Embeds (D590): the allow-list in the frame's CSP, and the players may autoplay / go full screen.
+    expect(frame.srcdoc).toContain('frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com');
+    expect(frame.getAttribute('allow')).toBe('autoplay; encrypted-media; picture-in-picture; fullscreen');
     expect(frame.srcdoc).toMatch(/Content-Security-Policy" content="default-src 'none'; script-src 'nonce-/);
     expect(frame.srcdoc).toContain('"__joryioPlacement"');
     expect(serves()[0].body.capabilities).toContain('content.html');
+  });
+
+  it('custom code (D590): placements.script only with both switches; a marked item renders cross-origin under the custom policy', async () => {
+    const coded = item({ kind: 'html', content: { kind: 'html', html: '<p>Hi</p><script>x()</script>', customCode: true } });
+    const strict = make({ allowHtml: true, responder: () => answer({ home_hero: hero({ items: [coded] }) }) });
+    const el = await insert(strict);
+    const f1 = el.find((e) => e.tagName === 'IFRAME')!;
+    expect(serves()[0].body.capabilities).not.toContain('placements.script');
+    expect(f1.getAttribute('sandbox')).toContain('allow-same-origin');
+    expect(f1.srcdoc).toMatch(/script-src 'nonce-/);
+    session_.clear();
+    const custom = make({ allowHtml: true, allowScripts: true, responder: () => answer({ home_hero: hero({ items: [coded] }) }) });
+    const el2 = await insert(custom);
+    const f2 = el2.find((e) => e.tagName === 'IFRAME')!;
+    expect(serves()[serves().length - 1].body.capabilities).toContain('placements.script');
+    expect(f2.getAttribute('sandbox')).toBe('allow-scripts allow-popups allow-popups-to-escape-sandbox');
+    expect(f2.srcdoc).toContain("script-src 'unsafe-inline' https:");
+    expect(f2.srcdoc).toContain('XO=true');
+    // Scripts switch alone (no HTML): neither HTML nor placements.script.
+    session_.clear();
+    const noHtml = make({ allowScripts: true, responder: () => answer({ home_hero: hero({ items: [] }) }) });
+    await insert(noHtml);
+    expect(serves()[serves().length - 1].body.capabilities).not.toContain('placements.script');
   });
 
   it('the HTML bridge acts only for a drawn frame', async () => {
@@ -521,6 +627,60 @@ describe('placements: drawing and viewability', () => {
     expect(tracks().map((t) => t.action)).toEqual(['displayed', 'clicked']);
     bridge.navigate('p1', 'javascript:alert(1)');
     expect((window as any).open).not.toHaveBeenCalled();
+  });
+
+  it('Scan 8: setPlacementCapabilities - a renderer the app declared says itself whether it plays games / runs custom code (the native SDKs\' call and values)', async () => {
+    let declared: string[] | null = ['content.native'];
+    const m = make({ allowHtml: true, allowScripts: true, declared: () => declared });
+    m.getPlacements(['home_hero']);
+    await flush();
+    expect(serves()[0].body.capabilities).toContain('content.html');
+    expect(serves()[0].body.capabilities).not.toContain('placements.game');
+    expect(serves()[0].body.capabilities).not.toContain('placements.script');
+    // Declared to play and run scripts: both said; and a change asks again for what is on the page.
+    declared = ['content.native', 'placements.game', 'placements.script'];
+    await insert(m);
+    m.capabilitiesChanged();
+    await flush();
+    const last = serves()[serves().length - 1].body.capabilities;
+    expect(last).toEqual(expect.arrayContaining(['placements.game', 'placements.script']));
+    // Never without HTML: a game item is HTML.
+    session_.clear();
+    const off = make({ allowHtml: false, declared: () => ['placements.game'] });
+    off.getPlacements(['home_hero']);
+    await flush();
+    expect(serves()[0].body.capabilities).not.toContain('placements.game');
+  });
+
+  it('game blocks (D586): placements.game is declared with content.html, and the bridge plays a drawn frame through /v1/in-app/game-play with the item token', async () => {
+    const off = make();
+    off.getPlacements(['home_hero']);
+    await flush();
+    expect(serves()[0].body.capabilities).not.toContain('placements.game');
+    session_.clear();
+    const html = item({ kind: 'html', deliveryToken: 'tok-game', content: { kind: 'html', html: '<div data-jry-game="spin"></div>' } });
+    const m = make({
+      allowHtml: true,
+      responder: (r) => (r.path === '/api/v1/in-app/game-play' ? { status: 200, body: { ok: true, playId: 'play-0001', prizeId: 'p10', segment: 2, win: true } } : answer({ home_hero: hero({ items: [html] }) })),
+    });
+    await insert(m);
+    expect(serves()[0].body.capabilities).toEqual(expect.arrayContaining(['content.html', 'placements.game']));
+    const bridge = (window as any).__joryioPlacement;
+    expect(await bridge.playGame('p999', 'spin', 'play-0001')).toMatchObject({ ok: false });
+    const res = await bridge.playGame('p1', 'spin', 'play-0001');
+    expect(res).toEqual({ ok: true, playId: 'play-0001', prizeId: 'p10', segment: 2, win: true });
+    const plays = calls.filter((c) => c.path === '/api/v1/in-app/game-play');
+    expect(plays).toHaveLength(1);
+    expect(Object.keys(plays[0].body).sort()).toEqual(['anonymousId', 'deliveryToken', 'gameId', 'playId']);
+    expect(plays[0].body).toMatchObject({ deliveryToken: 'tok-game', gameId: 'spin', playId: 'play-0001' });
+    expect(plays[0].init.headers['X-SDK-Key']).toBe('jry_sdk_web_test');
+    // An item the app draws itself plays through item.playGame - the same body (the name every SDK uses).
+    const drawn = (await m.getPlacements(['home_hero'])).home_hero.items[0];
+    expect(await drawn.playGame('spin', 'play-0002')).toMatchObject({ ok: true });
+    const again = calls.filter((c) => c.path === '/api/v1/in-app/game-play');
+    expect(again).toHaveLength(2);
+    expect(Object.keys(again[1].body).sort()).toEqual(['anonymousId', 'deliveryToken', 'gameId', 'playId']);
+    expect(again[1].body).toMatchObject({ deliveryToken: 'tok-game', gameId: 'spin', playId: 'play-0002' });
   });
 
   it('a data-only item is not drawn (the app draws it from getPlacements)', async () => {

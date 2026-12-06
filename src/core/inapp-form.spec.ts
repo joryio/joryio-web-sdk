@@ -72,6 +72,8 @@ function runBootstrap(srcdoc: string, host: Record<string, any>) {
     readyState: 'complete',
     documentElement: { className: '', scrollWidth: 320, scrollHeight: 200 },
     body: { scrollWidth: 320, scrollHeight: 200 },
+    // The bootstrap's countdown runtime looks for countdown blocks; none here.
+    querySelectorAll: () => [],
     addEventListener: (type: string, fn: (e: any) => void) => {
       (listeners[type] ||= []).push(fn);
     },

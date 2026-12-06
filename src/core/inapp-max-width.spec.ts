@@ -137,6 +137,46 @@ describe('the message frame', () => {
     await m.dismiss('c-modal');
     expect(listeners.resize).toHaveLength(0);
   });
+
+  // A message taller than the screen (customer HTML or a long Drag & drop
+  // page; queued 2026-12-05 after #1213). The frame took the content's full
+  // height inside a position:fixed container, so a 1400px modal on an 800px
+  // screen ran off the bottom edge with no way to scroll to its end. Measured
+  // in headless Chrome at 1280x800 and 390x760: before, the frame's bottom was
+  // at 1436px (modal), its top at -707px (slide-up); after, every partial type
+  // fits the viewport and its document scrolls. This harness lays nothing
+  // out, so the test pins the rule and what it depends on.
+  describe('content taller than the screen', () => {
+    const rule = (id: string) => {
+      const css = (globalThis as any).document.getElementById(`joryio-style-${id}`).textContent as string;
+      return css.replace(/\s+/g, ' ');
+    };
+
+    it('a modal, slide-up or banner frame is capped at 90% of the viewport and keeps the full content height inside', () => {
+      for (const type of ['modal', 'slideup', 'banner'] as const) {
+        const { bridge, iframe } = show(html(type));
+        expect(rule(`c-${type}`)).toContain('.joryio-inapp:not(.joryio-inapp-fullscreen) > iframe { max-height: 90vh; max-height: 90dvh; }');
+        const container = (globalThis as any).document.getElementById(`joryio-inapp-c-${type}`);
+        expect(container.className.split(' ')).toContain('joryio-inapp');
+        expect(container.className.split(' ')).not.toContain('joryio-inapp-fullscreen');
+        bridge.setSize(`c-${type}`, 400, 1400);
+        // The frame's own height stays the content's; the stylesheet cap makes
+        // the document inside it scroll.
+        expect(iframe.style.height).toBe('1400px');
+      }
+    });
+
+    it('fullscreen is not capped', () => {
+      show(html('fullscreen'));
+      const container = (globalThis as any).document.getElementById('joryio-inapp-c-fullscreen');
+      expect(container.className.split(' ')).toContain('joryio-inapp-fullscreen');
+    });
+
+    it("the message document does not hide its overflow, so it can scroll", () => {
+      const { iframe } = show(html('modal'));
+      expect(iframe.srcdoc).not.toMatch(/overflow\s*:\s*hidden/);
+    });
+  });
 });
 
 describe('the srcdoc measures height at the given width', () => {
@@ -160,6 +200,8 @@ describe('the srcdoc measures height at the given width', () => {
       documentElement: { className: '', scrollWidth: 680, scrollHeight: 600 },
       body: { scrollWidth: 680, scrollHeight: 180, getBoundingClientRect: () => ({ height: 179.5 }) },
       addEventListener() {},
+      // The bootstrap's countdown runtime looks for countdown blocks; none here.
+      querySelectorAll: () => [],
     };
     const window: any = { innerWidth: 680, addEventListener() {} };
     window.parent = { innerWidth: 1280, __joryioInApp: { setSize } };

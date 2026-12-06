@@ -116,9 +116,12 @@ export function installFakeDocument(): { mounted: any[] } {
       className: '',
       textContent: '',
       innerHTML: '',
-      setAttribute() {},
-      getAttribute() {
-        return null;
+      _attrs: {} as Record<string, string>,
+      setAttribute(name: string, value: string) {
+        el._attrs[name] = String(value);
+      },
+      getAttribute(name: string) {
+        return name in el._attrs ? el._attrs[name] : null;
       },
       addEventListener(type: string, fn: () => void) {
         el['on_' + type] = fn;

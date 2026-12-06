@@ -22,7 +22,7 @@ import {
 } from './network';
 import { UTMManager } from './utm';
 import { InAppMessagingManager, InAppCampaign } from './inapp';
-import { PlacementManager, Placement, PlacementHandle, InsertPlacementOptions, PlacementsUpdatedCallback, PlacementConsent } from './placements';
+import { PlacementManager, Placement, PlacementItem, PlacementHandle, InsertPlacementOptions, PlacementsUpdatedCallback, PlacementConsent } from './placements';
 import { CardManager, Card, CardFeed, CardFeedHandle, CardsUpdatedCallback, GetCardsOptions, MountCardFeedOptions } from './cards';
 import { JoryioSubscription, joryioSubscription } from './subscription';
 import { LinkRouter, JoryioLinkHandler } from './links';
@@ -265,6 +265,8 @@ export class JoryioSDK {
   private inapp!: InAppMessagingManager;
   /** Placements: spots inside the page filled per visitor (placements.ts). */
   private placements!: PlacementManager;
+  /** setPlacementCapabilities: what the app's own placement renderer draws (null = the SDK's frame). */
+  private placementHostCapabilities: string[] | null = null;
   /** Content cards: the person's feed (cards.ts). */
   private cards!: CardManager;
   // Created with the instance, so setLinkHandler works before init().
@@ -560,6 +562,7 @@ export class JoryioSDK {
     // Without this the setter is never called and the flag is permanently
     // false, so every HTML campaign is refused with no way to opt in.
     this.inapp.setAllowHtmlJsInAppMessages(this.config.inApp.allowHtmlJsInAppMessages);
+    this.inapp.setAllowCustomScriptsInAppMessages(this.config.inApp.allowCustomScriptsInAppMessages);
 
     // Page context (D444 Phase 4): one tracker for overlays, placements and page edits.
     this.pageContext = new PageContextTracker(this.config.pageContext);
@@ -581,6 +584,8 @@ export class JoryioSDK {
       {
         consent: () => this.placementConsent(),
         allowHtml: () => this.config.inApp.allowHtmlJsInAppMessages,
+        allowScripts: () => this.config.inApp.allowCustomScriptsInAppMessages,
+        declaredCapabilities: () => this.placementHostCapabilities,
         requestTimeoutMs: this.config.requestTimeout,
         noteStatus: (status, data) => this.network.noteSuspended(status, data),
         bridge: {
@@ -2093,6 +2098,13 @@ export class JoryioSDK {
         // After a switch the in-app state was cleared: start it again.
         if (previousUserId !== userId) this.resyncInApp(switching);
       });
+    // Another person (anonymous -> user, or A -> B without reset()): this
+    // browser's push subscription is re-registered under them, as on iOS
+    // and Android (Scan 9, finding 3). Until now only reset(), consent and
+    // the next page load did it, so A's pushes kept landing on the browser B
+    // had signed in on. Not forced: the registration marker already compares
+    // the identity, so the same user identified again sends nothing.
+    if (previousUserId !== userId) this._push.syncExistingSubscription().catch(() => undefined);
   }
 
   /**
@@ -2910,7 +2922,18 @@ export class JoryioSDK {
    * true for "queued", the queue, the in-flight batch and the pending identify
    * were all cleared and lost on every navigation.
    */
-  private handlePageUnload(): void {
+  private handlePageUnload(event?: Event): void {
+    try {
+      this.handOffAtPageUnload();
+    } finally {
+      // The page is going (pagehide; beforeunload can still be cancelled):
+      // what this tab keeps is stored and no longer claimed, so the next page
+      // or another open tab sends it at once (Scan 9, finding 5).
+      if (this.isInitialized && (!event || event.type === 'pagehide')) this.queue.releaseClaim();
+    }
+  }
+
+  private handOffAtPageUnload(): void {
     if (!this.isInitialized) return;
     // Offline: nothing can leave. Everything stays stored for the next page
     // view - a hand-off would only take events out of storage for a request
@@ -3606,6 +3629,47 @@ export class JoryioSDK {
       return {};
     }
     return this.placements.getPlacements(placementKeys);
+  }
+
+  /**
+   * Viewability for an item you draw yourself from `getPlacements`: calls
+   * `item.markDisplayed()` once at least half of `element` was in view for
+   * one second, with the page visible - the rule `insertPlacement` applies.
+   * Pass a held-out visitor's placement (`isControl`) with its empty spot to
+   * report that spot instead. Returns a JoryioSubscription: `cancel()` it to
+   * stop early (for example when the element is reused for another item).
+   * The same name and rule on every Joryio SDK (`JoryioPlacementVisibility`
+   * on iOS, Android, React Native and Unity).
+   */
+  trackPlacementVisibility(target: PlacementItem | Placement, element: Element): JoryioSubscription {
+    if (!this.isInitialized) {
+      this.logger.error('SDK not initialized');
+      return joryioSubscription(() => undefined);
+    }
+    return this.placements.trackPlacementVisibility(target, element);
+  }
+
+  /**
+   * Declare what YOUR placement renderer can draw, when you draw items from
+   * `getPlacements` yourself (Scan 8 - the same call and values as Android,
+   * iOS, React Native and Unity): `['content.native', 'placements.game']`
+   * when it plays game blocks through `item.playGame(gameId, playId)`,
+   * `['content.native']` when it does not; add `placements.script` only
+   * when it runs the scripts of an item marked `customCode` itself. The
+   * server serves an item with a game only to a request that says
+   * `placements.game`, so declare it only if you play. null or empty = not
+   * declared: the SDK describes its own frame (`insertPlacement`), which
+   * plays games whenever `allowHtmlJsInAppMessages` is on. A game item is
+   * HTML, so `placements.game` is sent only with that switch on. One answer
+   * for the whole page (one placements request serves every spot); a change
+   * asks again for the placements on the page. May be called before `init`.
+   */
+  setPlacementCapabilities(capabilities?: string[] | null): void {
+    const declared = Array.isArray(capabilities) ? capabilities.filter((c) => typeof c === 'string' && c.trim() !== '').map((c) => c.trim()) : [];
+    const value = declared.length ? declared : null;
+    const changed = JSON.stringify(value) !== JSON.stringify(this.placementHostCapabilities);
+    this.placementHostCapabilities = value;
+    if (changed && this.isInitialized && this.placements) this.placements.capabilitiesChanged();
   }
 
   /** Ask the server again (default: every placement on the page). At most once per key per PLACEMENT_MIN_REFRESH_SECONDS. */

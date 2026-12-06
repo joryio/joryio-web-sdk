@@ -147,6 +147,22 @@ describe('identify() in a single-page app', () => {
     sdk.identify('user-spa');
     await waitFor(() => calls.some((c) => c.path === '/api/v1/in-app/sync' && c.body.userId === 'user-spa'));
   });
+
+  it('re-registers the push subscription when the user changes, and only then (Scan 9, finding 3)', async () => {
+    sdk = new JoryioSDK({ ...BASE_CONFIG, trackSessionStart: false });
+    const pushSync = jest.spyOn((sdk as any)._push, 'syncExistingSubscription');
+    await settle(10);
+    pushSync.mockClear();
+
+    sdk.identify('user-a');
+    expect(pushSync).toHaveBeenCalledTimes(1);
+    sdk.identify('user-a'); // the same person again: nothing to re-bind
+    expect(pushSync).toHaveBeenCalledTimes(1);
+    sdk.identify('user-b'); // a switch without reset()
+    expect(pushSync).toHaveBeenCalledTimes(2);
+    // Not forced: the marker (endpoint + identity) decides, so a repeat is free.
+    expect(pushSync).toHaveBeenLastCalledWith();
+  });
 });
 
 describe('in-app requests identify the visitor by ids, never by email', () => {

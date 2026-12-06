@@ -1,6 +1,6 @@
 {
   "name": "@joryio/web-sdk",
-  "version": "1.4.0-beta.16",
+  "version": "1.5.0-beta.1",
   "description": "Joryio Web Tracking SDK - Lightweight analytics and event tracking",
   "main": "dist/joryio.cjs.js",
   "module": "dist/joryio.mjs",
@@ -93,7 +93,7 @@
     ]
   },
   "overrides": {
-    "minimatch@9.0.3": "9.0.9",
+    "minimatch@>=7.4.0 <11.0.8": "^11.0.10",
     "serialize-javascript": "^7.1.4"
   }
 }

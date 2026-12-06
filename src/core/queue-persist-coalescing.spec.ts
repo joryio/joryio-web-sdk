@@ -157,6 +157,9 @@ describe('coalescing never costs durability', () => {
     const first = makeQueue(storage);
     for (let i = 0; i < 10; i++) first.enqueue(ev(i));
     first.persistNow();
+    // The page goes: pagehide releases its claim (Scan 9, finding 5 - a tab
+    // still open keeps its events; see queue-multi-tab.spec.ts).
+    first.releaseClaim();
 
     // New page load, same storage.
     const second = makeQueue(storage);

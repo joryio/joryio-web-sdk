@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.5.0 - 2026-12-06
+
+### Added
+
+- **Countdown blocks** in HTML in-app messages and HTML placement items (needs `allowHtmlJsInAppMessages`). A block ends at a fixed time, or a set time after the visitor first sees it. The SDK updates it every second and, when time is up, hides the block, shows its "ended" text or closes the message, as set in the editor. For a countdown that starts on first view, the first-seen time is kept in the site's `localStorage` (`jry-cd:<block id>`), so the visitor sees the same deadline on every page. Older SDK versions show the message without the block - never with frozen digits.
+- **Game blocks** - spin the wheel, scratch card, pick a gift and mystery discount - in in-app messages, journey in-app steps and HTML placement items (needs `allowHtmlJsInAppMessages`). The prize, the wheel's segment and any coupon code come from the server, never from the page; one play per displayed message, so a retry is the same play. A game that is sold out, ended, not available, not eligible or over its play limit shows the message's own text and disables the play button. A site that draws placement items itself plays a game with `item.playGame(gameId, playId)`.
+- `setPlacementCapabilities(capabilities)`: a page that draws placement items itself from `getPlacements` declares what its renderer can draw - `['content.native']`, plus `'placements.game'` if it plays games with `item.playGame`, plus `'placements.script'` if it runs custom code itself. `null` or an empty list means "not declared" and keeps the SDK's own frame, as before. A change asks again for the placements on the page. Also available in the async snippet.
+- **Embeds** in in-app messages and placement items: an `<iframe>` from YouTube (including youtube-nocookie), Vimeo, Wistia, Loom, Spotify or Google Maps plays inside the message, with fullscreen and autoplay allowed.
+- **Custom code, opt-in**: new option `inApp.allowCustomScriptsInAppMessages` (default `false`, needs `allowHtmlJsInAppMessages`). With it on, a message or HTML placement item that was saved with custom code runs its own scripts in a cross-origin sandboxed frame: it may connect to and embed any https address, but it cannot read your page, its cookies or its storage.
+- `joryio.trackPlacementVisibility(item, element)`: viewability for a placement item your site draws itself. It calls `item.markDisplayed()` once at least half of `element` has been in view for one second with the page visible - the same rule `insertPlacement` and the card feed use - and returns a subscription whose `cancel()` stops it. Pass a held-out visitor's placement (`isControl`) with its empty spot to report that spot. The same helper is `JoryioPlacementVisibility` on iOS, Android, React Native and Unity.
+
+### Fixed
+
+- An HTML in-app message taller than the window can now be scrolled to its end. A modal, slide-up or banner is at most 90% of the viewport tall and scrolls inside, as on iOS and Android; the close button stays in its corner. Fullscreen messages are unchanged.
+- `identify()` of a different person (or of a visitor who was anonymous) re-registers this browser's push subscription under the new person straight away, as iOS and Android do. Before, the previous person's pushes could keep arriving until `reset()`, a consent change or the next page load.
+- Several open tabs of one site no longer lose or repeat each other's events: the stored queue is shared and each tab sends only its own events (a tab that closes leaves its unsent events to another tab or the next page). A tab that sat idle past the session timeout joins the session another tab already started, and in-app frequency caps count across tabs, so a "once" message shown in one tab is not shown again in another. New storage key `event_queue_owners`.
+
 ## 1.4.0 - 2026-11-18
 
 No change (1.4.0-beta.16). Checked against this beta's iOS and Android fix for an event tracked just before `optOut()`: the browser runs `track()` and `optOut()` on one thread, so an event can never be inserted after the opt-out cleared the queue, and the flush checks that sending is allowed in the same step that starts the request; a request already in flight when the queue is cleared never puts its batch back (the queue's clear generation). The rule is the same: dropped, unless a request carrying it had already started when `optOut()` was called.

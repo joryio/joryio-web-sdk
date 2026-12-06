@@ -2,7 +2,7 @@
  * SDK Configuration Types and Defaults
  */
 
-export const SDK_VERSION = '1.4.0-beta.16'; // keep in sync with package.json (sdk-version-parity.spec.ts pins it)
+export const SDK_VERSION = '1.5.0-beta.1'; // keep in sync with package.json (sdk-version-parity.spec.ts pins it)
 
 /**
  * Sent on EVERY request to the API, so the dashboard can show which SDK
@@ -125,6 +125,18 @@ export interface InAppOptions {
    * skipped without consuming their frequency cap or reporting an impression.
    */
   allowHtmlJsInAppMessages?: boolean;
+
+  /**
+   * Run the author's own code in an in-app message the server marked as
+   * custom code (BACKLOG D590). Off by default, and effective only together
+   * with `allowHtmlJsInAppMessages` and the workspace setting "Allow custom
+   * code in in-app messages". Such a message renders in a CROSS-ORIGIN frame
+   * (sandbox without allow-same-origin): its scripts run, it may use the
+   * network (https) and embed any https frame, and it reaches the SDK only
+   * through the same bridge - it cannot read this page, its cookies or its
+   * storage. Every other message keeps the nonce CSP (no author script).
+   */
+  allowCustomScriptsInAppMessages?: boolean;
 
   /**
    * Fill every `<div data-joryio-placement="key">` on the page (and those added
@@ -370,6 +382,7 @@ export interface UserTraits {
  */
 const NESTED_CONFIG_KEYS: Record<string, string> = {
   allowHtmlJsInAppMessages: 'inApp',
+  allowCustomScriptsInAppMessages: 'inApp',
   evaluationMode: 'inApp',
   syncInterval: 'inApp',
   displayOptions: 'inApp',
@@ -424,6 +437,7 @@ export function resolveConfig(config: InitConfig): ResolvedConfig {
       zIndex: config.inApp?.displayOptions?.zIndex || 999999,
     },
     allowHtmlJsInAppMessages: config.inApp?.allowHtmlJsInAppMessages === true,
+    allowCustomScriptsInAppMessages: config.inApp?.allowCustomScriptsInAppMessages === true,
     autoMountPlacements: config.inApp?.autoMountPlacements !== false,
     onMessageDisplay: config.inApp?.onMessageDisplay || (() => {}),
     onMessageClick: config.inApp?.onMessageClick || (() => {}),

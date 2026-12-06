@@ -544,7 +544,8 @@ describe('rule 57: in-app HTML may only load its own document', () => {
     new JoryioSDK({ ...BASE_CONFIG, trackSessionStart: false, inApp: { enabled: true, allowHtmlJsInAppMessages: true } } as any);
     await waitFor(() => iframes.length === 1 && calls.some((c) => c.path.endsWith('/v1/in-app/track') && c.body.displayedAt));
     const frame = iframes[0];
-    expect(frame.attrs.sandbox).toBe('allow-scripts allow-same-origin allow-popups');
+    // No allow-top-navigation (rule 57); escape-sandbox only lets a tab an embedded player opens be a normal page (D590).
+    expect(frame.attrs.sandbox).toBe('allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox');
     expect(frame.srcdoc).not.toContain('</style><meta');
     expect(frame.srcdoc).toContain('p{}<\\/style><meta');
     frame.on_load(); // its own document

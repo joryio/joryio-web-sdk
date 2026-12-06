@@ -3,6 +3,8 @@
  * Handles in-app message campaigns, display, and tracking
  */
 
+import { IN_APP_GAME_SCRIPT } from './inapp-game-script';
+import { IN_APP_COUNTDOWN_SCRIPT } from './inapp-countdown-script';
 import {
   hasPageTargeting,
   isPageTrigger,
@@ -132,6 +134,12 @@ export interface InAppCampaign {
          * already resolved by the server; see inAppMaxWidth for the fallback.
          */
         maxWidth?: number;
+        /**
+         * The server marked this message as custom code (BACKLOG D590). With
+         * allowCustomScriptsInAppMessages on, it renders in a cross-origin
+         * frame where its scripts run; otherwise under the nonce CSP.
+         */
+        customCode?: boolean;
       }
     | {
         kind: 'native';
@@ -284,6 +292,51 @@ export function inAppFrameWidth(maxWidth: number, viewportWidth: number, margin:
 
 // Host-window key the in-app iframes call into (same-origin). Internal.
 const HOST_BRIDGE_KEY = '__joryioInApp';
+
+/**
+ * Embeds (BACKLOG D590): the frames every in-app document may load - the
+ * same text on every SDK and the backend (common/in-app-custom-code/custom-code.ts),
+ * pinned by the parity suite. Author script stays blocked; the players run
+ * in their own origin.
+ */
+export const IN_APP_EMBED_FRAME_SRC =
+  'frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://fast.wistia.net https://fast.wistia.com https://www.loom.com https://open.spotify.com https://www.google.com/maps/ https://maps.google.com';
+
+/**
+ * The policy of a custom-code message (D590), byte for byte the same on every
+ * SDK. No nonce: a nonce makes browsers ignore 'unsafe-inline'. Only ever used
+ * in a frame WITHOUT allow-same-origin.
+ */
+export const IN_APP_CUSTOM_CODE_CSP =
+  "default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; img-src https: data:; media-src https: data:; font-src https: data:; frame-src https:; connect-src https:; form-action 'none'; base-uri 'none'; upgrade-insecure-requests";
+
+/** What the content frame delegates to the frames inside it (a video player). */
+export const IN_APP_FRAME_ALLOW = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
+
+/** The bridge surface a custom-code frame may call over postMessage - the same verbs as the same-origin bridge, nothing more. */
+export const CUSTOM_CODE_BRIDGE_METHODS: ReadonlySet<string> = new Set([
+  'logCustomEvent',
+  'setCustomUserAttribute',
+  'changeUser',
+  'requestPushPermission',
+  'logConversion',
+  'submitForm',
+  'playGame',
+  'logClick',
+  'navigate',
+  'closeMessage',
+  'setSize',
+]);
+
+/** The page origin a custom-code frame posts to ('*' only where the page has none, e.g. file:). */
+export function hostOriginForFrames(): string {
+  try {
+    const o = typeof window !== 'undefined' ? window.location?.origin : undefined;
+    return o && o !== 'null' ? o : '*';
+  } catch {
+    return '*';
+  }
+}
 
 // Storage key for persisted per-campaign impression timestamps. Persisting these
 // is what makes 'once'/'lifetime'/'session' frequency caps survive page reloads
@@ -517,6 +570,10 @@ export class InAppMessagingManager {
    * interpreter.
    */
   private allowHtmlJsInAppMessages = false;
+  /** allowCustomScriptsInAppMessages (D590): author scripts in a message marked customCode, cross-origin. */
+  private allowCustomScriptsInAppMessages = false;
+  /** The postMessage listener of each displayed custom-code frame (removed with it). */
+  private customCodeListeners: Map<string, (e: MessageEvent) => void> = new Map();
 
   /**
    * What this build can actually render, sent on every session sync.
@@ -536,6 +593,15 @@ export class InAppMessagingManager {
     // their data to the app (placements.ts) - the same words every SDK sends.
     const caps = ['content.native', 'placements', 'content.data'];
     if (this.allowHtmlJsInAppMessages) caps.push('content.html');
+    // `content.game`: this build's HTML renderer runs the game block runtime
+    // (inapp-game-script.ts) - the server serves game messages only to it
+    // (BACKLOG D586). The same word on every SDK.
+    if (this.allowHtmlJsInAppMessages) caps.push('content.game');
+    // `content.embed`: the frame's CSP lets the embed allow-list play (D590).
+    if (this.allowHtmlJsInAppMessages) caps.push('content.embed');
+    // `content.script`: this build runs custom code in a cross-origin frame -
+    // the server serves a custom-code message only to a request naming it.
+    if (this.allowHtmlJsInAppMessages && this.allowCustomScriptsInAppMessages) caps.push('content.script');
     // `page_context`: this build checks a campaign's page rules and fires page triggers.
     if (this.page) caps.push(PAGE_CONTEXT_CAPABILITY);
     // `page_query`: the context carries the page's query string (`search`) for URL parameter rules.
@@ -612,6 +678,11 @@ export class InAppMessagingManager {
   /** Set from SDK init (allowHtmlJsInAppMessages). */
   setAllowHtmlJsInAppMessages(value: boolean): void {
     this.allowHtmlJsInAppMessages = value;
+  }
+
+  /** Set from SDK init (allowCustomScriptsInAppMessages). */
+  setAllowCustomScriptsInAppMessages(value: boolean): void {
+    this.allowCustomScriptsInAppMessages = value;
   }
   private bridge: InAppBridge | null = null;
   private auth: InAppAuthProvider | null = null;
@@ -833,14 +904,34 @@ export class InAppMessagingManager {
    * 'lifetime'/'session' frequency caps hold across page reloads and sessions.
    */
   private loadImpressionTimestamps(): void {
+    this.mergeStoredImpressions();
+  }
+
+  /**
+   * Fold the stored history into memory: the union of each campaign's shown
+   * timestamps. Every tab of the site shares the stored copy (Scan 9, finding
+   * 11): it used to be read once at load and overwritten whole on every
+   * display, so a 'once' message shown in tab A was shown again in tab B, and
+   * B's write erased A's record for the next page view too.
+   */
+  private mergeStoredImpressions(): void {
     if (!this.storage) return;
     try {
       const stored = this.storage.get<Record<string, number[]>>(IMPRESSIONS_STORAGE_KEY);
-      if (stored && typeof stored === 'object') {
-        for (const [campaignId, timestamps] of Object.entries(stored)) {
-          if (Array.isArray(timestamps)) {
-            this.impressionTimestamps.set(campaignId, timestamps.filter((t) => typeof t === 'number'));
-          }
+      if (!stored || typeof stored !== 'object') return;
+      for (const [campaignId, timestamps] of Object.entries(stored)) {
+        if (!Array.isArray(timestamps)) continue;
+        const theirs = timestamps.filter((t) => typeof t === 'number');
+        const mine = this.impressionTimestamps.get(campaignId);
+        if (!mine) {
+          this.boundedMapSet(this.impressionTimestamps, campaignId, theirs, MAX_IMPRESSION_TIMESTAMPS);
+          continue;
+        }
+        const known = new Set(mine);
+        const added = theirs.filter((t) => !known.has(t));
+        if (added.length) {
+          mine.push(...added);
+          mine.sort((x, y) => x - y);
         }
       }
     } catch (error) {
@@ -849,10 +940,12 @@ export class InAppMessagingManager {
   }
 
   /**
-   * Persist the current per-campaign impression timestamps to storage.
+   * Persist the per-campaign impression timestamps, merged with what other
+   * tabs stored since this one last read (Scan 9, finding 11).
    */
   private persistImpressionTimestamps(): void {
     if (!this.storage) return;
+    this.mergeStoredImpressions();
     try {
       const serialized: Record<string, number[]> = {};
       this.impressionTimestamps.forEach((timestamps, campaignId) => {
@@ -950,6 +1043,13 @@ export class InAppMessagingManager {
         this.trackImpression(campaignId, 'clicked').catch(() => {});
         return this.submitForm(campaignId, values);
       },
+      // A game block (BACKLOG D586): the SERVER draws the prize; the answer
+      // ({ ok, prizeId, segment, win, code? } | { ok: false, reason }) goes
+      // back to the message's runtime, which animates to it.
+      playGame: (campaignId: string, gameId: string, playId: string) => {
+        if (!this.displayedMessages.has(campaignId) || typeof gameId !== 'string' || typeof playId !== 'string') return Promise.resolve({ ok: false, reason: 'unavailable' });
+        return this.playGame(campaignId, gameId, playId);
+      },
       // Size the content iframe from the message's reported dimensions. Only
       // the HEIGHT follows the content. The width is the host's decision:
       // modal/slideup get min(maxWidth, viewport - margin) before the content
@@ -965,6 +1065,11 @@ export class InAppMessagingManager {
         const iframe = this.iframes.get(campaignId);
         if (!iframe || !Number.isFinite(height) || height <= 0) return;
         const type = this.displayedMessages.get(campaignId)?.campaign.type;
+        // Content taller than the screen: the stylesheet caps a non-fullscreen
+        // frame at 90% of the viewport (`.joryio-inapp:not(...) > iframe`) and
+        // the message scrolls inside its frame, as the Android and iOS web
+        // views do. Before, the frame took the full height inside a fixed
+        // container and everything below the screen edge was unreachable.
         iframe.style.height = type === 'fullscreen' ? '100%' : `${Math.ceil(height)}px`;
       },
     };
@@ -1676,6 +1781,10 @@ export class InAppMessagingManager {
         background: transparent;
         color-scheme: normal;
       }
+      .joryio-inapp:not(.joryio-inapp-fullscreen) > iframe {
+        max-height: 90vh;
+        max-height: 90dvh;
+      }
 
       .joryio-inapp-modal {
         top: 50%;
@@ -2057,7 +2166,25 @@ export class InAppMessagingManager {
       // link and redirect goes through the bridge's `navigate`, which the HOST
       // page carries out (rule 57) - the message document itself may never
       // navigate anything.
-      iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-popups');
+      // CUSTOM CODE (D590): a message the server marked as custom code, on a
+      // site that opted in (allowCustomScriptsInAppMessages), renders WITHOUT
+      // allow-same-origin: its document gets an opaque origin, so the author's
+      // scripts cannot read this page, its cookies or its storage. The bridge
+      // then goes over postMessage (customCodeBridge), checked by source.
+      const customCode =
+        this.allowCustomScriptsInAppMessages && campaign.content?.kind === 'html' && campaign.content.customCode === true;
+      // allow-popups-to-escape-sandbox: a tab an embedded player opens (its
+      // logo, "watch on ...") is a normal page, not a sandboxed one.
+      iframe.setAttribute(
+        'sandbox',
+        customCode ? 'allow-scripts allow-popups allow-popups-to-escape-sandbox' : 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox',
+      );
+      // Embeds (D590): delegate what a video player needs to the frames the
+      // CSP allows (the author's iframe still asks for them with its own
+      // `allow` / allowfullscreen).
+      iframe.setAttribute('allow', IN_APP_FRAME_ALLOW);
+      iframe.setAttribute('allowfullscreen', '');
+      if (customCode) this.customCodeBridge(campaign.id, iframe);
       // Only the initial document may load (rule 57). A second `load` means the
       // frame navigated away from its srcdoc (a meta refresh, a link the
       // bootstrap did not catch): the message is removed rather than left
@@ -2066,11 +2193,14 @@ export class InAppMessagingManager {
       iframe.addEventListener('load', () => {
         frameLoads++;
         let onSrcdoc = true;
-        try {
-          const href = iframe.contentWindow?.location?.href;
-          onSrcdoc = href === undefined || href === 'about:srcdoc';
-        } catch {
-          onSrcdoc = false; // cross-origin: it navigated
+        // A custom-code frame is cross-origin from the start: only the load count tells.
+        if (!customCode) {
+          try {
+            const href = iframe.contentWindow?.location?.href;
+            onSrcdoc = href === undefined || href === 'about:srcdoc';
+          } catch {
+            onSrcdoc = false; // cross-origin: it navigated
+          }
         }
         if (frameLoads > 1 || !onSrcdoc) {
           this.logger.warn(`In-app message ${campaign.id} tried to navigate its frame; it has been closed`);
@@ -2095,12 +2225,18 @@ export class InAppMessagingManager {
         iframe.style.width = `${inAppFrameWidth(maxWidth, this.hostViewportWidth())}px`;
         this.watchViewport();
       }
-      iframe.srcdoc = this.buildSrcdoc(
-        campaign.id,
-        renderedHtml,
-        campaign.content?.kind === 'html' ? campaign.content.css : '',
-        campaign.type,
-      );
+      iframe.srcdoc = customCode
+        ? buildInAppSrcdoc(campaign.id, renderedHtml, campaign.content?.kind === 'html' ? campaign.content.css : '', campaign.type, HOST_BRIDGE_KEY, {
+            customCode: true,
+            hostOrigin: hostOriginForFrames(),
+            viewportWidth: this.hostViewportWidth(),
+          })
+        : this.buildSrcdoc(
+            campaign.id,
+            renderedHtml,
+            campaign.content?.kind === 'html' ? campaign.content.css : '',
+            campaign.type,
+          );
       container.appendChild(iframe);
       this.iframes.set(campaign.id, iframe);
 
@@ -2187,6 +2323,47 @@ export class InAppMessagingManager {
     // displayed (confirmDisplay), paired with the `displayed` report - as on iOS.
 
     this.logger.info(`Displayed campaign: ${campaign.name} (${campaign.id})`);
+  }
+
+  /**
+   * The bridge of a custom-code frame (D590). The frame is cross-origin, so
+   * it cannot call `window.parent[HOST_BRIDGE_KEY]`; its bootstrap posts
+   * `{ __jry: 'call', m, args, id }` instead. Accepted only when the message
+   * comes from THIS frame's window (event.source) with the opaque origin a
+   * sandbox without allow-same-origin has, for a method of the existing
+   * bridge surface - and the campaign id is the host's own, never the
+   * message's, so a frame can only act on itself. Answers (a form, a game)
+   * go back to that window only.
+   */
+  private customCodeBridge(campaignId: string, iframe: HTMLIFrameElement): void {
+    if (typeof window === 'undefined') return;
+    const previous = this.customCodeListeners.get(campaignId);
+    if (previous) window.removeEventListener('message', previous);
+    const listener = (e: MessageEvent) => {
+      const frame = iframe.contentWindow;
+      if (!frame || e.source !== frame) return;
+      if (e.origin !== 'null') return;
+      const d = e.data as { __jry?: unknown; m?: unknown; args?: unknown; id?: unknown } | null;
+      if (!d || d.__jry !== 'call' || typeof d.m !== 'string' || !CUSTOM_CODE_BRIDGE_METHODS.has(d.m)) return;
+      const host = (window as any)[HOST_BRIDGE_KEY];
+      const fn = host?.[d.m];
+      if (typeof fn !== 'function') return;
+      const args = Array.isArray(d.args) ? d.args.slice(0, 4) : [];
+      let result: unknown;
+      try {
+        result = fn.apply(host, [campaignId, ...args]);
+      } catch {
+        result = undefined;
+      }
+      if (typeof d.id === 'number' && result && typeof (result as Promise<unknown>).then === 'function') {
+        (result as Promise<unknown>).then(
+          (value) => frame.postMessage({ __jry: 'reply', id: d.id, result: value }, '*'),
+          () => frame.postMessage({ __jry: 'reply', id: d.id, result: { ok: false } }, '*'),
+        );
+      }
+    };
+    this.customCodeListeners.set(campaignId, listener);
+    window.addEventListener('message', listener);
   }
 
   /** The host page's layout width: without the scrollbar where the browser says so. */
@@ -2335,6 +2512,11 @@ export class InAppMessagingManager {
       container.remove(); // also removes the child content iframe
     }
     this.iframes.delete(campaignId);
+    const customListener = this.customCodeListeners.get(campaignId);
+    if (customListener) {
+      this.customCodeListeners.delete(campaignId);
+      if (typeof window !== 'undefined') window.removeEventListener('message', customListener);
+    }
     this.frameMaxWidths.delete(campaignId);
     this.unwatchViewportIfIdle();
     if (backdrop) {
@@ -2378,6 +2560,49 @@ export class InAppMessagingManager {
   /**
    * Track impression
    */
+  /**
+   * Play a message's game block (BACKLOG D586): POST /v1/in-app/game-play
+   * with the message's delivery token (the server plays the campaign,
+   * variant and person IT served) and this SDK's identity headers.
+   */
+  private async playGame(campaignId: string, gameId: string, playId: string): Promise<Record<string, unknown>> {
+    const message = this.displayedMessages.get(campaignId);
+    const deliveryToken = message?.campaign?.deliveryToken;
+    if (!deliveryToken) return { ok: false, reason: 'unavailable' };
+    if (!this.runtime.canSend()) return { ok: false, reason: 'unavailable' };
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), this.runtime.requestTimeoutMs);
+    const subjectUser = this.identity.getUserId();
+    try {
+      const response = await fetch(`${this.apiEndpoint}/v1/in-app/game-play`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-SDK-Key': this.sdkKey,
+          ...sdkIdentityHeaders(),
+          ...(this.auth?.getSdkAuthHeaders(subjectUser, subjectUser ? null : this.identity.getAnonymousId()) || {}),
+        },
+        body: JSON.stringify({
+          deliveryToken,
+          gameId,
+          playId,
+          campaignId,
+          userId: subjectUser || undefined,
+          anonymousId: this.identity.getAnonymousId(),
+        }),
+        signal: controller.signal,
+      });
+      await this.maybeHandleSdkAuthError(response, `${this.apiEndpoint}/v1/in-app/game-play`, subjectUser);
+      const json = await response.json().catch(() => null);
+      if (!json || typeof json !== 'object') return { ok: false, reason: 'network' };
+      return json;
+    } catch {
+      return { ok: false, reason: 'network' };
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
   /** Post a message form's values with this SDK's identity; the answer is the server's verdict for the message runtime. */
   private async submitForm(campaignId: string, values: Record<string, unknown>): Promise<{ ok: boolean; message?: string; redirect?: string; errors?: string[] }> {
     const message = this.displayedMessages.get(campaignId);
@@ -2531,6 +2756,8 @@ export class InAppMessagingManager {
 
     const { maxImpressions, timeWindow, minDelayBetweenImpressions } = campaign.frequencyCap;
     if (!maxImpressions || !timeWindow) return true;
+    // What other open tabs displayed counts too (Scan 9, finding 11).
+    this.mergeStoredImpressions();
     const timestamps = this.impressionTimestamps.get(campaign.id) || [];
 
     // Calculate time window in milliseconds
@@ -2815,7 +3042,15 @@ export function buildInAppSrcdoc(
   css: string,
   type: InAppCampaign['type'] | 'placement',
   bridgeKey: string = HOST_BRIDGE_KEY,
+  /**
+   * Custom code (D590): the document runs in a cross-origin frame, under the
+   * custom-code policy, and its bridge posts to `hostOrigin` instead of
+   * calling the parent's object. `viewportWidth` is the host's (the frame
+   * cannot read the parent's).
+   */
+  opts: { customCode?: boolean; hostOrigin?: string; viewportWidth?: number } = {},
 ): string {
+  const custom = opts.customCode === true;
   const cid = JSON.stringify(campaignId);
   const key = JSON.stringify(bridgeKey);
   // Content-sized types: the HOST picks the width (min(maxWidth, viewport -
@@ -2830,14 +3065,19 @@ export function buildInAppSrcdoc(
   const contentSized = type === 'modal' || type === 'slideup' || type === 'placement';
   const bodySizing = contentSized ? 'body{display:flow-root;}' : '';
   const bootstrap = `(function(){
-    var CID=${cid},KEY=${key},SIZED=${contentSized ? 'true' : 'false'};
+    var CID=${cid},KEY=${key},SIZED=${contentSized ? 'true' : 'false'},XO=${custom ? 'true' : 'false'},HO=${JSON.stringify(custom ? opts.hostOrigin || '*' : '')},VPW=${custom ? Math.max(0, Math.floor(Number(opts.viewportWidth) || 0)) : 0};
     // Per-device visibility: tag the root with the REAL device class from the
     // HOST page viewport (the iframe is message-sized, so its own innerWidth is
     // useless here). The jr-vp-* → jr-hide-* rules in <style> then hide elements
     // the dashboard marked "Mobile only" / "Desktop only". <=480 = mobile.
-    try{var __vp=0;try{__vp=window.parent.innerWidth||0;}catch(e){}if(!__vp)__vp=window.innerWidth||0;document.documentElement.className+=(__vp<=480?' jr-vp-mobile':' jr-vp-desktop');}catch(e){}
+    try{var __vp=VPW;try{if(!__vp)__vp=window.parent.innerWidth||0;}catch(e){}if(!__vp)__vp=window.innerWidth||0;document.documentElement.className+=(__vp<=480?' jr-vp-mobile':' jr-vp-desktop');}catch(e){}
     function host(){try{return window.parent[KEY]||null;}catch(e){return null;}}
-    function call(m,args){var b=host();if(b&&typeof b[m]==='function'){try{return b[m].apply(b,[CID].concat(args||[]));}catch(e){}}}
+    // Cross-origin (custom code, D590): the host's object is out of reach, so
+    // calls are posted to the page; it answers forms and games by id.
+    var XP={},XS=0;
+    if(XO){window.addEventListener('message',function(e){if(e.source!==window.parent)return;var d=e.data;if(!d||d.__jry!=='reply')return;var p=XP[d.id];delete XP[d.id];if(p)p(d.result);});}
+    function xcall(m,args){var id=++XS,pr;if(m==='submitForm'||m==='playGame'){pr=new Promise(function(r){XP[id]=r;});}try{window.parent.postMessage({__jry:'call',m:m,args:args||[],id:id},HO);}catch(e){}return pr;}
+    function call(m,args){if(XO)return xcall(m,args);var b=host();if(b&&typeof b[m]==='function'){try{return b[m].apply(b,[CID].concat(args||[]));}catch(e){}}}
     window.joryioBridge={
       logCustomEvent:function(name,props){call('logCustomEvent',[name,props]);},
       setCustomUserAttribute:function(k,v){call('setCustomUserAttribute',[k,v]);},
@@ -2845,6 +3085,7 @@ export function buildInAppSrcdoc(
       requestPushPermission:function(){call('requestPushPermission',[]);},
       logConversion:function(ev){call('logConversion',[ev||'in_app_conversion']);},
       submitForm:function(values){return call('submitForm',[values]);},
+      playGame:function(gameId,playId){return call('playGame',[gameId,playId]);},
       logClick:function(action){call('logClick',[action]);},
       navigate:function(url,target){call('navigate',[url,target]);},
       closeMessage:function(){call('closeMessage',[]);}
@@ -2879,6 +3120,10 @@ export function buildInAppSrcdoc(
       var p=window.joryioBridge.submitForm(d);if(!p||typeof p.then!=='function'){msg('This form cannot be sent here.',false);f.removeAttribute('data-jry-busy');if(btn)btn.disabled=false;return}
       p.then(function(r){if(r&&r.ok){if(r.redirect){window.joryioBridge.navigate(r.redirect,'_top');return}var els2=f.querySelectorAll('input,select,textarea,button');for(var j=0;j<els2.length;j++){els2[j].disabled=true}msg(r.message||'Thank you.',true)}else{msg((r&&(r.message||(r.errors&&r.errors[0])))||'Something went wrong. Please try again.',false);f.removeAttribute('data-jry-busy');if(btn)btn.disabled=false}}).catch(function(){msg('Something went wrong. Please try again.',false);f.removeAttribute('data-jry-busy');if(btn)btn.disabled=false});
     },true);
+    // Game blocks (BACKLOG D586): the server draws the prize (inapp-game-script.ts).
+    ${IN_APP_GAME_SCRIPT}
+    // Countdown blocks (BACKLOG D613): an evergreen first-seen time in the site's own localStorage (inapp-countdown-script.ts).
+    ${IN_APP_COUNTDOWN_SCRIPT}
     function reportSize(){try{var b=document.body,de=document.documentElement;var w=Math.max(b?b.scrollWidth:0,de.scrollWidth);var h=SIZED&&b?Math.ceil(Math.max(b.scrollHeight,b.getBoundingClientRect?b.getBoundingClientRect().height:0)):Math.max(b?b.scrollHeight:0,de.scrollHeight);call('setSize',[w,h]);}catch(e){}}
     if(document.readyState!=='loading')reportSize();else document.addEventListener('DOMContentLoaded',reportSize);
     window.addEventListener('load',reportSize);
@@ -2914,25 +3159,30 @@ export function buildInAppSrcdoc(
    *                       fetch, so nothing legitimate needs the network
    */
   const nonce = randomNonce();
-  const csp = [
+  const strict = [
     "default-src 'none'",
     `script-src 'nonce-${nonce}'`,
     "style-src 'unsafe-inline'",
     'img-src https: data:',
     'media-src https: data:',
     'font-src https: data:',
+    // Embeds (D590): the allow-list's players, in their own origin.
+    IN_APP_EMBED_FRAME_SRC,
     "connect-src 'none'",
     "form-action 'none'",
     "base-uri 'none'",
     'upgrade-insecure-requests',
   ].join('; ');
+  // Custom code (D590): the author's scripts run - in a frame that is not
+  // same-origin with the page (the caller's sandbox has no allow-same-origin).
+  const csp = custom ? IN_APP_CUSTOM_CODE_CSP : strict;
 
   // The author's CSS goes inside <style>: a `</style>` in it would end the
   // sheet and inject markup (a meta refresh, a form) into the message
   // document. `</` is written `<\/` - the same characters to the CSS parser,
   // never an end tag to the HTML parser (rule 57).
   css = escapeStyleText(css);
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="viewport" content="width=device-width, initial-scale=1"><style>html,body{margin:0;padding:0;}img,video{max-width:100%;height:auto;}${bodySizing}${visRules}${css}</style></head><body>${html}<script nonce="${nonce}">${bootstrap}</script></body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="viewport" content="width=device-width, initial-scale=1"><style>html,body{margin:0;padding:0;}img,video{max-width:100%;height:auto;}${bodySizing}${visRules}${css}</style></head><body>${html}${custom ? '<script>' : `<script nonce="${nonce}">`}${bootstrap}</script></body></html>`;
 }
 
 /**

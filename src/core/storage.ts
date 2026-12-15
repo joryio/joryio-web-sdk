@@ -38,12 +38,19 @@ export class StorageManager {
     return bucketHash(key).toString(36);
   }
 
-  constructor(sdkKey: string, logger: Logger) {
+  /**
+   * @param memoryOnly keep everything in memory and never touch localStorage:
+   *   the store of an instance whose SDK key was refused (BACKLOG D619). It
+   *   used to write an anonymous id, a device id and a session under the
+   *   placeholder key's namespace, though nothing was ever sent - and iOS,
+   *   whose SDK stays unstarted on a refused key, stores nothing.
+   */
+  constructor(sdkKey: string, logger: Logger, memoryOnly = false) {
     this.prefix = `jry_${StorageManager.hashKey(sdkKey)}_`;
     this.logger = logger;
-    this.isLocalStorageAvailable = this.checkLocalStorageAvailable();
+    this.isLocalStorageAvailable = memoryOnly ? false : this.checkLocalStorageAvailable();
 
-    if (!this.isLocalStorageAvailable) {
+    if (!this.isLocalStorageAvailable && !memoryOnly) {
       this.logger.warn('LocalStorage not available, using in-memory storage');
     }
   }

@@ -22,7 +22,7 @@ import {
 } from './network';
 import { UTMManager } from './utm';
 import { InAppMessagingManager, InAppCampaign } from './inapp';
-import { PlacementManager, Placement, PlacementHandle, InsertPlacementOptions, PlacementsUpdatedCallback, PlacementConsent } from './placements';
+import { PlacementManager, Placement, PlacementItem, PlacementHandle, InsertPlacementOptions, PlacementsUpdatedCallback, PlacementConsent } from './placements';
 import { CardManager, Card, CardFeed, CardFeedHandle, CardsUpdatedCallback, GetCardsOptions, MountCardFeedOptions } from './cards';
 import { JoryioSubscription, joryioSubscription } from './subscription';
 import { LinkRouter, JoryioLinkHandler } from './links';
@@ -44,6 +44,7 @@ import { WriteOutbox, OutboxEntry, OUTBOX_KEY } from './outbox';
 import { valueProblem, withoutUnsendableValues } from './values';
 import { resetToRefusal, rememberSignedInAnonymousId, SIGNED_IN_ANONYMOUS_IDS_KEY } from './reset-to';
 import { consumeClickIdentityTokenFromLocation, readClickIdentityToken, withoutClickIdentityToken } from './click-identity';
+import { pageCart } from './cart-value';
 
 /**
  * The visitor's own opt-out, persisted so it survives a reload. It used to
@@ -123,6 +124,16 @@ export const PRE_INIT_BASELINE = new WeakMap<object, { optedOut: boolean; consen
  * that decision came after the callback).
  */
 export type DataGateReason = 'optedOut' | 'denied' | 'purged';
+
+/** track()'s third argument. */
+export interface TrackOptions {
+  /**
+   * The event was already recorded elsewhere (a store plugin sent it
+   * server-side): show it to this page - triggers, listeners, the cart value -
+   * and never send it. Put the recorded event's id in the `event_id` property.
+   */
+  recorded?: boolean;
+}
 
 /**
  * Run `run` with the SDK's data calls dropped (rule 83): the snippet replays
@@ -241,8 +252,55 @@ export type PreInitDecision =
   | { method: 'updateConsent'; consent: TrackingConsent }
   | { method: 'wipeData' };
 
+/**
+ * Privacy decisions made on an instance whose SDK key was refused (BACKLOG
+ * D619). Such an instance stores nothing under its placeholder key, but a
+ * privacy decision is never lost: it is kept here for this page and, best
+ * effort, in one key-independent localStorage entry for the next page, and
+ * the next instance with a valid key applies it as a decision made before
+ * init - as Android's pre-init recorder and the async snippet's queue do.
+ */
+const REFUSED_DECISIONS_STORAGE_KEY = 'jry_refused_privacy_decisions';
+let refusedDecisions: PreInitDecision[] = [];
+
+function recordRefusedDecision(decision: PreInitDecision): void {
+  refusedDecisions.push(decision);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(REFUSED_DECISIONS_STORAGE_KEY, JSON.stringify(refusedDecisions));
+    }
+  } catch {
+    // Memory still holds it for this page.
+  }
+}
+
+/** The decisions recorded by refused instances, once: the caller applies them. */
+function takeRefusedDecisions(): PreInitDecision[] {
+  let taken = refusedDecisions;
+  refusedDecisions = [];
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (!taken.length) {
+        const stored = JSON.parse(localStorage.getItem(REFUSED_DECISIONS_STORAGE_KEY) || '[]');
+        if (Array.isArray(stored)) taken = stored.filter((d: any) => d && typeof d.method === 'string');
+      }
+      localStorage.removeItem(REFUSED_DECISIONS_STORAGE_KEY);
+    }
+  } catch {
+    // Nothing stored, or storage unavailable: memory only.
+  }
+  return taken;
+}
+
 export class JoryioSDK {
   private static instance: JoryioSDK | null = null;
+
+  /**
+   * This SDK takes `track(name, props, { recorded: true })`. The store
+   * plugins' page mirrors check it before mirroring: an older SDK would
+   * ignore the option and send the copy.
+   */
+  readonly recordedEvents = true;
 
   private config!: ResolvedConfig;
   private logger!: Logger;
@@ -265,6 +323,8 @@ export class JoryioSDK {
   private inapp!: InAppMessagingManager;
   /** Placements: spots inside the page filled per visitor (placements.ts). */
   private placements!: PlacementManager;
+  /** setPlacementCapabilities: what the app's own placement renderer draws (null = the SDK's frame). */
+  private placementHostCapabilities: string[] | null = null;
   /** Content cards: the person's feed (cards.ts). */
   private cards!: CardManager;
   // Created with the instance, so setLinkHandler works before init().
@@ -289,6 +349,14 @@ export class JoryioSDK {
   private isOptedOut: boolean = false;
   /** The SDK key was missing or malformed: an inert instance (see the constructor). */
   private disabled: boolean = false;
+  /**
+   * The SDK key was refused (missing, malformed, or a mobile app's key):
+   * BACKLOG D619. Stricter than `disabled`, which an editor preview frame also
+   * sets: a refused instance keeps its storage in memory only and its id
+   * getters answer what iOS answers before its SDK starts - `getAnonymousId()`
+   * '' and `getUserId()` null.
+   */
+  private keyRefused: boolean = false;
   /** Consent pending: collect locally, send nothing until it is granted. */
   private consentPending: boolean = false;
   private userOptedOut: boolean = false;
@@ -354,6 +422,7 @@ export class JoryioSDK {
       // eslint-disable-next-line no-console -- the logger is silent by default and this is the reason nothing works
       console.error(`[Joryio] SDK not started: ${keyProblem}. Calls on this instance are ignored.`);
       this.disabled = true;
+      this.keyRefused = true;
     } else if (editorFrame()) {
       // The page editor's Mobile view (a frame in the editor tab): a preview, not a visit - nothing is sent or applied.
       this.disabled = true;
@@ -371,8 +440,20 @@ export class JoryioSDK {
 
     this.logger.info(`Initializing Joryio SDK v${SDK_VERSION}`);
 
+    // `inApp.displayOptions.closeButton` (deprecated, D627) only ever switched
+    // off the ✕ the SDK added to HTML messages, which it no longer adds. It is
+    // accepted and ignored; say so once, in debug mode, so a site that set it
+    // is not left wondering why it does nothing.
+    if (config?.inApp?.displayOptions?.closeButton !== undefined) {
+      this.logger.warn(
+        'inApp.displayOptions.closeButton is deprecated and ignored: the SDK adds no close button to HTML in-app messages - ' +
+          'their close control is part of the design (the Close Button block, or data-joryio-action="closeMessage").',
+      );
+    }
+
     // Initialize core components
-    this.storage = new StorageManager(this.config.sdkKey, this.logger);
+    // Memory only for a refused key (D619): nothing is written to localStorage.
+    this.storage = new StorageManager(this.config.sdkKey, this.logger, this.keyRefused);
 
     // --- Privacy state -------------------------------------------------
     // Two independent switches (contract item 24): the app's consent banner
@@ -510,7 +591,9 @@ export class JoryioSDK {
       this.logger,
       this.storage,
       {
-        closeButton: true,
+        // No `closeButton`: the SDK adds no ✕ to an HTML message any more
+        // (D627) - its close control is part of the design, as on iOS and
+        // Android. A native message's ✕ follows the campaign's `closeButton`.
         backdropClose: true,
         // The RESOLVED displayOptions, which used to be dropped here: config.ts
         // resolves zIndex / backdropColor / closeButtonColor / defaultPosition /
@@ -560,6 +643,8 @@ export class JoryioSDK {
     // Without this the setter is never called and the flag is permanently
     // false, so every HTML campaign is refused with no way to opt in.
     this.inapp.setAllowHtmlJsInAppMessages(this.config.inApp.allowHtmlJsInAppMessages);
+    this.inapp.setAllowCustomScriptsInAppMessages(this.config.inApp.allowCustomScriptsInAppMessages);
+    this.inapp.setShowToAutomatedBrowsers(this.config.inApp.showToAutomatedBrowsers);
 
     // Page context (D444 Phase 4): one tracker for overlays, placements and page edits.
     this.pageContext = new PageContextTracker(this.config.pageContext);
@@ -581,6 +666,8 @@ export class JoryioSDK {
       {
         consent: () => this.placementConsent(),
         allowHtml: () => this.config.inApp.allowHtmlJsInAppMessages,
+        allowScripts: () => this.config.inApp.allowCustomScriptsInAppMessages,
+        declaredCapabilities: () => this.placementHostCapabilities,
         requestTimeoutMs: this.config.requestTimeout,
         noteStatus: (status, data) => this.network.noteSuspended(status, data),
         bridge: {
@@ -713,7 +800,10 @@ export class JoryioSDK {
     // Decisions made before init (the snippet's queue) take effect NOW,
     // before anything below can send under the state they replace.
     PRE_INIT_BASELINE.set(this, { optedOut: this.userOptedOut, consent: this.trackingConsent });
-    for (const decision of preInit || []) this.applyPreInitDecision(decision);
+    // Decisions made on an instance whose key was refused come first (D619):
+    // they were made before this one existed.
+    const decisions = [...(this.keyRefused ? [] : takeRefusedDecisions()), ...(preInit || [])];
+    for (const decision of decisions) this.applyPreInitDecision(decision);
 
     this.recomputePrivacy();
     if (this.isOptedOut) {
@@ -1819,9 +1909,17 @@ export class JoryioSDK {
   }
 
   /**
-   * Track an event
+   * Track an event.
+   *
+   * `options.recorded: true` - the event was already RECORDED elsewhere (a
+   * store plugin sent it server-side) and is only being shown to this page:
+   * it fires in-app / on-site `event` triggers (with their property
+   * conditions), page listeners and the page's cart value, exactly like a
+   * tracked event, but it is never queued or sent. Pass the server-side
+   * event's id as the `event_id` property: if a copy ever reaches the server
+   * anyway, ingest drops it as a duplicate.
    */
-  track(eventName: string, properties?: Record<string, any>): void {
+  track(eventName: string, properties?: Record<string, any>, options?: TrackOptions): void {
     if (!this.isInitialized) {
       this.logger.error('SDK not initialized');
       return;
@@ -1839,6 +1937,11 @@ export class JoryioSDK {
     // whitespace-only name is accepted there, so it is not refused here.
     if (typeof eventName !== 'string' || eventName.length < 1 || eventName.length > MAX_NAME_LENGTH) {
       this.logger.error(`track() needs an event name of 1-${MAX_NAME_LENGTH} characters; event dropped`);
+      return;
+    }
+
+    if (options?.recorded === true) {
+      this.showRecordedEvent(eventName, properties);
       return;
     }
 
@@ -1934,6 +2037,8 @@ export class JoryioSDK {
       // whether or not it triggers a message, and a throwing display path must
       // not lose the event. Triggering is a display decision, not a substitute
       // for analytics.
+      // The page's cart value (progress bars): before the triggers, so a message it shows draws the new value.
+      pageCart.noteEvent(eventName, eventProperties);
       if (this.canSend()) {
         try {
           this.inapp?.onEventTracked(eventName, eventProperties);
@@ -1964,6 +2069,25 @@ export class JoryioSDK {
     } catch (error) {
       // Never throw into the host page.
       this.logger.error('track() failed:', error);
+    }
+  }
+
+  /**
+   * A recorded event (`track(name, props, { recorded: true })`): what a
+   * tracked event does on the page - the page's cart value, in-app and
+   * placement `event` triggers - and nothing else: no queue, no network, no
+   * session activity, no Show when re-check (that asks the server, which
+   * has the event from its recorder).
+   */
+  private showRecordedEvent(eventName: string, properties?: Record<string, any>): void {
+    try {
+      const props: Record<string, any> = properties && typeof properties === 'object' && !Array.isArray(properties) ? { ...properties } : {};
+      pageCart.noteEvent(eventName, props);
+      if (!this.canSend()) return;
+      this.inapp?.onEventTracked(eventName, props);
+      this.placements?.onEventTracked(eventName, props);
+    } catch (error) {
+      this.logger.error('A recorded event failed on the page:', error);
     }
   }
 
@@ -2093,6 +2217,13 @@ export class JoryioSDK {
         // After a switch the in-app state was cleared: start it again.
         if (previousUserId !== userId) this.resyncInApp(switching);
       });
+    // Another person (anonymous -> user, or A -> B without reset()): this
+    // browser's push subscription is re-registered under them, as on iOS
+    // and Android (Scan 9, finding 3). Until now only reset(), consent and
+    // the next page load did it, so A's pushes kept landing on the browser B
+    // had signed in on. Not forced: the registration marker already compares
+    // the identity, so the same user identified again sends nothing.
+    if (previousUserId !== userId) this._push.syncExistingSubscription().catch(() => undefined);
   }
 
   /**
@@ -2681,6 +2812,10 @@ export class JoryioSDK {
    * optOut(). The same split Android and iOS make.
    */
   async wipeData(): Promise<void> {
+    if (this.keyRefused) {
+      recordRefusedDecision({ method: 'wipeData' });
+      return;
+    }
     if (!this.isInitialized) {
       this.logger.error('SDK not initialized');
       return;
@@ -2910,7 +3045,18 @@ export class JoryioSDK {
    * true for "queued", the queue, the in-flight batch and the pending identify
    * were all cleared and lost on every navigation.
    */
-  private handlePageUnload(): void {
+  private handlePageUnload(event?: Event): void {
+    try {
+      this.handOffAtPageUnload();
+    } finally {
+      // The page is going (pagehide; beforeunload can still be cancelled):
+      // what this tab keeps is stored and no longer claimed, so the next page
+      // or another open tab sends it at once (Scan 9, finding 5).
+      if (this.isInitialized && (!event || event.type === 'pagehide')) this.queue.releaseClaim();
+    }
+  }
+
+  private handOffAtPageUnload(): void {
     if (!this.isInitialized) return;
     // Offline: nothing can leave. Everything stays stored for the next page
     // view - a hand-off would only take events out of storage for a request
@@ -3039,6 +3185,12 @@ export class JoryioSDK {
    * not lift it - only optIn() does.
    */
   optOut(): void {
+    // A refused key (D619): recorded for the next instance with a valid key.
+    if (this.keyRefused) {
+      this.userOptedOut = true;
+      recordRefusedDecision({ method: 'optOut' });
+      return;
+    }
     if (!this.isInitialized) {
       this.logger.error('SDK not initialized');
       return;
@@ -3063,6 +3215,11 @@ export class JoryioSDK {
    * consent - a denied consent stays denied until updateConsent('granted').
    */
   optIn(): void {
+    if (this.keyRefused) {
+      this.userOptedOut = false;
+      recordRefusedDecision({ method: 'optIn' });
+      return;
+    }
     if (!this.isInitialized) {
       this.logger.error('SDK not initialized');
       return;
@@ -3096,12 +3253,19 @@ export class JoryioSDK {
    * the consent banner says.
    */
   updateConsent(consent: TrackingConsent): void {
-    if (!this.isInitialized) {
+    if (!this.isInitialized && !this.keyRefused) {
       this.logger.error('SDK not initialized');
       return;
     }
     if (consent !== 'granted' && consent !== 'denied' && consent !== 'pending') {
       this.logger.error(`updateConsent expects 'granted', 'denied' or 'pending', got ${String(consent)}`);
+      return;
+    }
+    if (this.keyRefused) {
+      // Recorded for the next instance with a valid key (D619); 'pending'
+      // never reopens a denial there either (storeConsent).
+      if (!(consent === 'pending' && this.trackingConsent === 'denied')) this.trackingConsent = consent;
+      recordRefusedDecision({ method: 'updateConsent', consent });
       return;
     }
     this.trackingConsent = this.storeConsent(consent);
@@ -3285,7 +3449,8 @@ export class JoryioSDK {
   /**
    * Get the current anonymous ID.
    *
-   * Always present: generated on first init and persisted in localStorage under
+   * Present once the SDK has started ('' on an instance whose SDK key was
+   * refused, which stores nothing): generated on first init and persisted in localStorage under
    * `jry_<hash(sdkKey)>_anonymous_id`. Stable across calls for the life of the
    * anonymous visitor; `reset()` (logout) regenerates it. This is the exact
    * `anonymousId` attached to every event `track()` sends, so it's the right id
@@ -3297,6 +3462,8 @@ export class JoryioSDK {
    * or from inside `ready(cb)`.
    */
   getAnonymousId(): string {
+    // '' after a refused SDK key, as iOS answers before its SDK starts (D619).
+    if (this.keyRefused) return '';
     return this.identity ? this.identity.getAnonymousId() : '';
   }
 
@@ -3306,6 +3473,7 @@ export class JoryioSDK {
    * after load (on the instance or inside `ready(cb)`).
    */
   getUserId(): string | null {
+    if (this.keyRefused) return null;
     return this.identity ? this.identity.getUserId() : null;
   }
 
@@ -3365,6 +3533,7 @@ export class JoryioSDK {
    * Get current user identity
    */
   getIdentity() {
+    if (this.keyRefused) return { userId: null, anonymousId: '', attributes: {} };
     return this.identity.getIdentity();
   }
 
@@ -3372,6 +3541,11 @@ export class JoryioSDK {
    * Get current session info
    */
   getSessionInfo() {
+    // No session after a refused SDK key: '' and now, as iOS answers (D619).
+    if (this.keyRefused) {
+      const now = Date.now();
+      return { sessionId: '', sessionStart: now, lastActivity: now, isNewSession: false };
+    }
     return this.session.getSessionInfo();
   }
 
@@ -3606,6 +3780,47 @@ export class JoryioSDK {
       return {};
     }
     return this.placements.getPlacements(placementKeys);
+  }
+
+  /**
+   * Viewability for an item you draw yourself from `getPlacements`: calls
+   * `item.markDisplayed()` once at least half of `element` was in view for
+   * one second, with the page visible - the rule `insertPlacement` applies.
+   * Pass a held-out visitor's placement (`isControl`) with its empty spot to
+   * report that spot instead. Returns a JoryioSubscription: `cancel()` it to
+   * stop early (for example when the element is reused for another item).
+   * The same name and rule on every Joryio SDK (`JoryioPlacementVisibility`
+   * on iOS, Android, React Native and Unity).
+   */
+  trackPlacementVisibility(target: PlacementItem | Placement, element: Element): JoryioSubscription {
+    if (!this.isInitialized) {
+      this.logger.error('SDK not initialized');
+      return joryioSubscription(() => undefined);
+    }
+    return this.placements.trackPlacementVisibility(target, element);
+  }
+
+  /**
+   * Declare what YOUR placement renderer can draw, when you draw items from
+   * `getPlacements` yourself (Scan 8 - the same call and values as Android,
+   * iOS, React Native and Unity): `['content.native', 'placements.game']`
+   * when it plays game blocks through `item.playGame(gameId, playId)`,
+   * `['content.native']` when it does not; add `placements.script` only
+   * when it runs the scripts of an item marked `customCode` itself. The
+   * server serves an item with a game only to a request that says
+   * `placements.game`, so declare it only if you play. null or empty = not
+   * declared: the SDK describes its own frame (`insertPlacement`), which
+   * plays games whenever `allowHtmlJsInAppMessages` is on. A game item is
+   * HTML, so `placements.game` is sent only with that switch on. One answer
+   * for the whole page (one placements request serves every spot); a change
+   * asks again for the placements on the page. May be called before `init`.
+   */
+  setPlacementCapabilities(capabilities?: string[] | null): void {
+    const declared = Array.isArray(capabilities) ? capabilities.filter((c) => typeof c === 'string' && c.trim() !== '').map((c) => c.trim()) : [];
+    const value = declared.length ? declared : null;
+    const changed = JSON.stringify(value) !== JSON.stringify(this.placementHostCapabilities);
+    this.placementHostCapabilities = value;
+    if (changed && this.isInitialized && this.placements) this.placements.capabilitiesChanged();
   }
 
   /** Ask the server again (default: every placement on the page). At most once per key per PLACEMENT_MIN_REFRESH_SECONDS. */

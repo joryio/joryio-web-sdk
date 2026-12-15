@@ -60,6 +60,9 @@ import type { LinkContext, LinkRouter } from './links';
 import { serverMarkerElement } from './page-edits';
 import {
   buildInAppSrcdoc,
+  IN_APP_FRAME_ALLOW,
+  CUSTOM_CODE_BRIDGE_METHODS,
+  hostOriginForFrames,
   inAppTriggerFilterMatches,
   normalizedElementId,
   IN_APP_DISPLAY_DWELL_MS,
@@ -133,7 +136,17 @@ export type PlacementItemKind = 'native' | 'html' | 'data';
 export type PlacementConsent = 'granted' | 'denied' | 'pending';
 
 export type PlacementContent =
-  | { kind: 'html'; html: string; css?: string }
+  | {
+      kind: 'html';
+      html: string;
+      css?: string;
+      /**
+       * The server marked this item as custom code (BACKLOG D590). With
+       * allowCustomScriptsInAppMessages on, it renders in a cross-origin
+       * frame where its scripts run; otherwise under the nonce CSP.
+       */
+      customCode?: boolean;
+    }
   | {
       kind: 'native';
       title?: string;
@@ -226,6 +239,13 @@ export interface PlacementItem {
   markClicked(elementId?: string): void;
   /** Report that the person closed it. The placement's dismissal rule applies on the server. */
   markDismissed(): void;
+  /**
+   * Play a game block in this HTML item when you draw it yourself (BACKLOG
+   * D586): the server draws the prize for the item's delivery token, as the
+   * SDK's own placement frame does. The same call on every Joryio SDK; never
+   * rejects - a failure is `{ ok: false, reason }`.
+   */
+  playGame(gameId: string, playId: string): Promise<Record<string, unknown>>;
 }
 
 export interface Placement {
@@ -285,6 +305,14 @@ export interface PlacementRuntime {
    */
   consent: () => PlacementConsent | null;
   allowHtml: () => boolean;
+  /** allowCustomScriptsInAppMessages (D590): run a custom-code item's scripts, cross-origin. */
+  allowScripts?: () => boolean;
+  /**
+   * What the app's OWN placement renderer can draw, declared with
+   * `setPlacementCapabilities` (Scan 8; Android, iOS, React Native and Unity
+   * have the same call), or null when not declared: the SDK's frame.
+   */
+  declaredCapabilities?: () => string[] | null;
   requestTimeoutMs?: number;
   noteStatus?: (status: number, data: any) => void;
   /** The SDK calls the HTML bridge reaches (custom events, attributes, push). */
@@ -463,6 +491,8 @@ export class PlacementManager {
   private deferredTimer: ReturnType<typeof setTimeout> | null = null;
   private listeners = new Set<PlacementsUpdatedCallback>();
   private mounts = new Set<Mount>();
+  /** Elements the app draws itself, measured by trackPlacementVisibility. */
+  private ownTrackers = new Set<ViewTracker>();
   /** Delivery handles already reported, per transition (displayed once, control once). */
   private reported = new Set<string>();
   /** Event-triggered items: when their event fired. */
@@ -472,7 +502,9 @@ export class PlacementManager {
   /** Bumped when WHO the placements are for changes; older answers are discarded. */
   private generation = 0;
   private mutationObserver: MutationObserver | null = null;
-  private frames = new Map<string, { iframe: HTMLIFrameElement; key: string; item: PlacementItemWire }>();
+  private frames = new Map<string, { iframe: HTMLIFrameElement; key: string; item: PlacementItemWire; customCode?: boolean }>();
+  /** The one postMessage listener for custom-code frames (D590), installed with the first. */
+  private customCodeListener: ((e: MessageEvent) => void) | null = null;
   private frameSeq = 0;
   private pageListener: (() => void) | null = null;
   private destroyed = false;
@@ -558,6 +590,32 @@ export class PlacementManager {
     await this.fetchKeys(wanted, true);
   }
 
+  /**
+   * Viewability for an item the app draws itself (BACKLOG D500): calls
+   * `target.markDisplayed()` once at least PLACEMENT_VIEWABLE_FRACTION of
+   * `element` was in view for IN_APP_DISPLAY_DWELL_MS without a break, with
+   * the page visible - trackViewable, the rule insertPlacement and the card
+   * feed use. `target` is an item, or a held-out visitor's placement for its
+   * empty spot. Once per call: leaving the view before the dwell restarts it,
+   * and after reporting it stops. `cancel()` the result to stop early.
+   */
+  trackPlacementVisibility(target: PlacementItem | Placement, element: Element): JoryioSubscription {
+    if (this.destroyed || !target || typeof target.markDisplayed !== 'function' || !element) {
+      return joryioSubscription(() => undefined);
+    }
+    let tracker: ViewTracker | null = null;
+    tracker = trackViewable(element, () => {
+      if (tracker) this.ownTrackers.delete(tracker);
+      target.markDisplayed();
+    });
+    this.ownTrackers.add(tracker);
+    return joryioSubscription(() => {
+      if (!tracker) return;
+      tracker.cancel();
+      this.ownTrackers.delete(tracker);
+    });
+  }
+
   /** Called with the placements that changed after each answer. Returns a JoryioSubscription. */
   onPlacementsUpdated(callback: PlacementsUpdatedCallback): JoryioSubscription {
     if (typeof callback !== 'function') return joryioSubscription(() => undefined);
@@ -629,6 +687,8 @@ export class PlacementManager {
     this.momentsUnsubscribe?.();
     this.momentsUnsubscribe = null;
     for (const mount of Array.from(this.mounts)) this.unmount(mount);
+    for (const t of Array.from(this.ownTrackers)) t.cancel();
+    this.ownTrackers.clear();
     this.mutationObserver?.disconnect();
     this.mutationObserver = null;
     if (this.batchTimer) clearTimeout(this.batchTimer);
@@ -645,6 +705,8 @@ export class PlacementManager {
       if (typeof window !== 'undefined' && (window as any)[PLACEMENT_BRIDGE_GLOBAL]?.__owner === this) {
         delete (window as any)[PLACEMENT_BRIDGE_GLOBAL];
       }
+      if (this.customCodeListener && typeof window !== 'undefined') window.removeEventListener('message', this.customCodeListener);
+      this.customCodeListener = null;
     } catch {
       /* ignore */
     }
@@ -997,8 +1059,32 @@ export class PlacementManager {
   private capabilities(): string[] {
     const caps = ['placements', 'content.native', 'content.data'];
     if (this.page) caps.push(PAGE_CONTEXT_CAPABILITY, PAGE_QUERY_CAPABILITY);
-    if (this.runtime.allowHtml()) caps.push('content.html');
+    // A renderer the app declared (setPlacementCapabilities) answers for itself;
+    // undeclared, the SDK's own frame - which plays games and runs custom code.
+    const declared = this.runtime.declaredCapabilities?.() ?? null;
+    if (this.runtime.allowHtml()) {
+      caps.push('content.html');
+      // `placements.game` (BACKLOG D586): the placement frame runs the same
+      // bootstrap and game runtime as an in-app message (buildInAppSrcdoc), and
+      // the bridge plays through POST /v1/in-app/game-play (playGame below).
+      if (declared ? declared.includes('placements.game') : true) caps.push('placements.game');
+    }
+    // `placements.script` (D590): this frame runs a custom-code item, cross-origin.
+    if (this.runtime.allowHtml() && this.runtime.allowScripts?.() === true && (declared ? declared.includes('placements.script') : true)) caps.push('placements.script');
     return caps;
+  }
+
+  /**
+   * The app declared another renderer (setPlacementCapabilities): every
+   * answer cached was given for the old capability list, so it is dropped
+   * and the placements on the page are asked for again.
+   */
+  capabilitiesChanged(): void {
+    this.cache.clear();
+    this.lastNetworkAt.clear();
+    this.persistCache();
+    const keys = this.mountedKeys();
+    if (keys.length) this.fetchKeys(keys, true).catch(() => undefined);
   }
 
   private normalize(key: string, wire: PlacementWire): PlacementWire {
@@ -1111,6 +1197,8 @@ export class PlacementManager {
       markDisplayed: () => this.current(generation) && this.report(key, item, 'displayed'),
       markClicked: (elementId?: string) => this.current(generation) && this.report(key, item, 'clicked', elementId),
       markDismissed: () => this.current(generation) && this.dismissItem(key, item),
+      playGame: (gameId: string, playId: string) =>
+        this.current(generation) && typeof gameId === 'string' && typeof playId === 'string' ? this.playGame(item, gameId, playId) : Promise.resolve({ ok: false, reason: 'unavailable' }),
     };
   }
 
@@ -1659,15 +1747,80 @@ export class PlacementManager {
     const iframe = document.createElement('iframe');
     iframe.className = 'joryio-placement-frame';
     iframe.setAttribute('data-joryio-item', item.id);
-    // The overlay's sandbox exactly: same-origin so the bootstrap can reach
-    // the host bridge; author script is stopped by the nonce CSP in the srcdoc.
-    iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-popups');
+    // CUSTOM CODE (D590): an item the server marked, on a site that opted in,
+    // renders WITHOUT allow-same-origin - an opaque origin, so its scripts
+    // cannot reach this page - and its bridge goes over postMessage
+    // (onCustomCodeMessage). Anything else: the overlay's sandbox exactly,
+    // same-origin so the bootstrap can reach the host bridge; author script
+    // is stopped by the nonce CSP in the srcdoc.
+    const customCode = this.runtime.allowHtml() && this.runtime.allowScripts?.() === true && content.customCode === true;
+    iframe.setAttribute(
+      'sandbox',
+      customCode ? 'allow-scripts allow-popups allow-popups-to-escape-sandbox' : 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox',
+    );
+    // Embeds (D590): a video player from the allow-list may autoplay (muted) and go full screen.
+    iframe.setAttribute('allow', IN_APP_FRAME_ALLOW);
+    iframe.setAttribute('allowfullscreen', '');
     iframe.setAttribute('title', 'Placement');
     iframe.style.cssText = 'display:block;width:100%;height:0;border:0;';
-    iframe.srcdoc = buildInAppSrcdoc(id, content.html || '', content.css || '', 'placement', PLACEMENT_BRIDGE_GLOBAL);
-    this.frames.set(id, { iframe, key: mount.key, item });
+    iframe.srcdoc = buildInAppSrcdoc(
+      id,
+      content.html || '',
+      content.css || '',
+      'placement',
+      PLACEMENT_BRIDGE_GLOBAL,
+      customCode ? { customCode: true, hostOrigin: hostOriginForFrames(), viewportWidth: typeof window !== 'undefined' ? window.innerWidth || 0 : 0 } : {},
+    );
+    if (customCode) this.listenForCustomCode();
+    this.frames.set(id, { iframe, key: mount.key, item, ...(customCode ? { customCode: true } : {}) });
     mount.frameIds.push(id);
     return iframe;
+  }
+
+  /**
+   * The bridge of the custom-code frames (D590). Such a frame is cross-origin,
+   * so its bootstrap posts `{ __jry: 'call', m, args, id }`. Accepted only from
+   * the window of a drawn CUSTOM-CODE frame (event.source), with the opaque
+   * origin a sandbox without allow-same-origin has, for a method of the
+   * existing bridge - and the frame id is the host's, so a frame acts only on
+   * itself. Answers (a game) go back to that window only.
+   */
+  private listenForCustomCode(): void {
+    if (this.customCodeListener || typeof window === 'undefined') return;
+    const listener = (e: MessageEvent) => {
+      if (e.origin !== 'null' || !e.source) return;
+      let frameId: string | null = null;
+      let frameWin: Window | null = null;
+      for (const [id, f] of this.frames) {
+        if (f.customCode && f.iframe.contentWindow && f.iframe.contentWindow === e.source) {
+          frameId = id;
+          frameWin = f.iframe.contentWindow;
+          break;
+        }
+      }
+      if (!frameId || !frameWin) return;
+      const d = e.data as { __jry?: unknown; m?: unknown; args?: unknown; id?: unknown } | null;
+      if (!d || d.__jry !== 'call' || typeof d.m !== 'string' || !CUSTOM_CODE_BRIDGE_METHODS.has(d.m)) return;
+      const host = (window as any)[PLACEMENT_BRIDGE_GLOBAL];
+      const fn = host?.[d.m];
+      if (typeof fn !== 'function') return;
+      const args = Array.isArray(d.args) ? d.args.slice(0, 4) : [];
+      let result: unknown;
+      try {
+        result = fn.apply(host, [frameId, ...args]);
+      } catch {
+        result = undefined;
+      }
+      if (typeof d.id === 'number' && result && typeof (result as Promise<unknown>).then === 'function') {
+        const target = frameWin;
+        (result as Promise<unknown>).then(
+          (value) => target.postMessage({ __jry: 'reply', id: d.id, result: value }, '*'),
+          () => target.postMessage({ __jry: 'reply', id: d.id, result: { ok: false } }, '*'),
+        );
+      }
+    };
+    this.customCodeListener = listener;
+    window.addEventListener('message', listener);
   }
 
   /**
@@ -1714,7 +1867,46 @@ export class PlacementManager {
         if (frame(id)) this.runtime.bridge?.requestPushPermission();
       },
       submitForm: () => Promise.resolve({ ok: false, message: 'Forms are not available in this spot.' }),
+      // A game block (BACKLOG D586): the SERVER draws the prize for the item
+      // it served (its delivery token); the answer goes back to the frame's
+      // game runtime, as in an in-app message.
+      playGame: (id: string, gameId: string, playId: string) => {
+        const f = frame(id);
+        if (!f || typeof gameId !== 'string' || typeof playId !== 'string') return Promise.resolve({ ok: false, reason: 'unavailable' });
+        return this.playGame(f.item, gameId, playId);
+      },
     };
+  }
+
+  /** POST /v1/in-app/game-play with the item's delivery token and this SDK's identity headers. */
+  private async playGame(item: PlacementItemWire, gameId: string, playId: string): Promise<Record<string, unknown>> {
+    const deliveryToken = item.deliveryToken;
+    // Only a consented, personal serve carries a token: a play is always a person's.
+    if (!deliveryToken || this.runtime.consent() !== 'granted') return { ok: false, reason: 'unavailable' };
+    const userId = this.identity.getUserId();
+    const anonymousId = this.identity.getAnonymousId();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeout = setTimeout(() => controller?.abort(), this.runtime.requestTimeoutMs ?? 10000);
+    try {
+      const response = await fetch(`${this.apiEndpoint}/v1/in-app/game-play`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-SDK-Key': this.sdkKey,
+          ...sdkIdentityHeaders(),
+          ...(this.auth?.getSdkAuthHeaders(userId, userId ? null : anonymousId) || {}),
+        },
+        body: JSON.stringify({ deliveryToken, gameId, playId, userId: userId || undefined, anonymousId: anonymousId || undefined }),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      const json = await response.json().catch(() => null);
+      if (!json || typeof json !== 'object') return { ok: false, reason: 'network' };
+      return json;
+    } catch {
+      return { ok: false, reason: 'network' };
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   // ── viewability ─────────────────────────────────────────────────────────
@@ -1753,6 +1945,10 @@ export class PlacementManager {
           if (this.pageVisible()) t.resume();
           else t.pause();
         }
+      }
+      for (const t of this.ownTrackers) {
+        if (this.pageVisible()) t.resume();
+        else t.pause();
       }
     };
     document.addEventListener('visibilitychange', this.pageListener);

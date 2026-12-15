@@ -4,7 +4,7 @@
  */
 
 import { JoryioSDK, PRE_INIT_BASELINE, runWithDataCallsDropped, DataGateReason } from './core/sdk';
-import type { TrackingConsent, PreInitDecision } from './core/sdk';
+import type { TrackingConsent, PreInitDecision, TrackOptions } from './core/sdk';
 import type { InitConfig, Plugin, InAppOptions, InAppDisplayOptions } from './core/config';
 import type { UTMParameters, UTMData } from './core/utm';
 import type { InAppCampaign, InAppMessage, InAppTrigger } from './core/inapp';
@@ -54,6 +54,7 @@ export type {
   PushSubscribeOptions,
   PushPermissionState,
   TrackingConsent,
+  TrackOptions,
   EcommerceProduct,
   EcommerceCartItem,
   EcommerceOrder,

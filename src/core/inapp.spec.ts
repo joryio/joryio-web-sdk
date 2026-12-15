@@ -111,6 +111,28 @@ describe('InAppMessagingManager impression persistence (frequency caps)', () => 
     const m2 = makeManager(null);
     expect((m2 as any).checkFrequencyCap(onceCampaign('camp-1'))).toBe(true);
   });
+  // Scan 9, finding 11: two open tabs share the stored history.
+  it("one tab's display counts in another open tab, and neither write erases the other's", () => {
+    const storage = makeStorage();
+    const a = makeManager(storage);
+    const b = makeManager(storage); // both open before either shows anything
+
+    (a as any).impressionTimestamps.set('camp-a', [1000]);
+    (a as any).persistImpressionTimestamps();
+    // Tab B, loaded earlier, still refuses camp-a (it used to read storage once).
+    expect((b as any).checkFrequencyCap(onceCampaign('camp-a'))).toBe(false);
+
+    (b as any).impressionTimestamps.set('camp-b', [2000]);
+    (b as any).persistImpressionTimestamps(); // used to overwrite camp-a's record
+    const stored = storage.get('inapp_impressions');
+    expect(stored['camp-a']).toEqual([1000]);
+    expect(stored['camp-b']).toEqual([2000]);
+
+    // The same campaign shown in both: the union of the shown times.
+    (a as any).impressionTimestamps.set('camp-b', [3000]);
+    (a as any).persistImpressionTimestamps();
+    expect(storage.get('inapp_impressions')['camp-b']).toEqual([2000, 3000]);
+  });
 });
 
 // Author CSS from a campaign's advanced section is injected into the HOST PAGE,

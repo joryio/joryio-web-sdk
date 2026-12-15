@@ -123,6 +123,7 @@ export class SessionManager {
    * Check session validity and refresh if needed (called when tab becomes visible)
    */
   private checkAndRefreshSession(): void {
+    if (this.adoptLiveStoredSession()) return;
     const lastActivity = this.storage.get<number>(LAST_ACTIVITY_KEY);
     const sessionStart = this.storage.get<number>(SESSION_START_KEY);
 
@@ -151,6 +152,7 @@ export class SessionManager {
    */
   refreshIfExpired(): boolean {
     if (!this.currentSessionId) return false;
+    if (this.adoptLiveStoredSession()) return false;
     const now = Date.now();
     // The later of this tab's exact stamp and the stored one (another tab
     // of the same site keeps the session alive too).
@@ -167,6 +169,31 @@ export class SessionManager {
       return true;
     }
     return false;
+  }
+
+  /**
+   * Another tab of the site already started a new session (after both sat
+   * idle past the timeout, the first to track starts S2 and stores it with a
+   * fresh activity stamp). This tab used to read that fresh stamp, decide its
+   * own S1 was still alive, and go on reporting S1 - one visit split across
+   * two sessions (Scan 9, finding 6). A stored session that differs from this
+   * tab's and is itself live is the visit's session: take it over. Its
+   * Session Start was tracked by the tab that started it, so none here.
+   * Returns true when the session id here changed.
+   */
+  private adoptLiveStoredSession(): boolean {
+    const stored = this.storage.get<string>(SESSION_ID_KEY);
+    if (!stored || stored === this.currentSessionId) return false;
+    const now = Date.now();
+    const storedActivity = this.storage.get<number>(LAST_ACTIVITY_KEY) || 0;
+    const storedStart = this.storage.get<number>(SESSION_START_KEY) || 0;
+    if (now - storedActivity >= this.sessionTimeoutMs || now - storedStart >= MAX_SESSION_AGE_MS) return false;
+    this.logger.debug(`Following the live session another tab started: ${stored} (was ${this.currentSessionId})`);
+    this.currentSessionId = stored;
+    this.isNewSession = false;
+    this.lastActivityAt = storedActivity;
+    this.lastActivityPersistedAt = storedActivity;
+    return true;
   }
 
   /**

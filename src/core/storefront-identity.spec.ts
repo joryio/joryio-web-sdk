@@ -35,10 +35,11 @@ describe('NetworkClient - storefront identity token', () => {
   it('attaches the token to an anonymous request of its own visitor only', async () => {
     const anon = { id: 'jry_vis_A' };
     const c = make(anon);
-    c.setStorefrontIdentityToken(sfToken('jry_vis_A'));
+    const token = sfToken('jry_vis_A');
+    c.setStorefrontIdentityToken(token);
     const calls = installFetch();
     await c.sendEvents(api, [{ type: 'X', anonymousId: 'jry_vis_A' }]);
-    expect(calls[0].init.headers[SDK_AUTH_HEADER]).toBe(sfToken('jry_vis_A'));
+    expect(calls[0].init.headers[SDK_AUTH_HEADER]).toBe(token);
   });
 
   it('never on an identified request', async () => {
@@ -66,7 +67,10 @@ describe('NetworkClient - storefront identity token', () => {
   it('an expiring token is not sent; the provider is asked for a fresh one', async () => {
     const c = make({ id: 'jry_vis_A' });
     c.setStorefrontIdentityToken(sfToken('jry_vis_A', { expInS: 5 }));
-    const provider = jest.fn(async () => sfToken('jry_vis_A', { tag: 'fresh' }));
+    // Built once: sfToken() reads the clock, so building it again for the
+    // assertion could cross a second boundary and give a different string.
+    const fresh = sfToken('jry_vis_A', { tag: 'fresh' });
+    const provider = jest.fn(async () => fresh);
     c.setStorefrontIdentityTokenProvider(provider);
     const calls = installFetch();
     await c.sendEvents(api, [{ type: 'X', anonymousId: 'jry_vis_A' }]);
@@ -74,7 +78,7 @@ describe('NetworkClient - storefront identity token', () => {
     await settle(5);
     expect(provider).toHaveBeenCalledTimes(1);
     await c.sendEvents(api, [{ type: 'Y', anonymousId: 'jry_vis_A' }]);
-    expect(calls[1].init.headers[SDK_AUTH_HEADER]).toBe(sfToken('jry_vis_A', { tag: 'fresh' }));
+    expect(calls[1].init.headers[SDK_AUTH_HEADER]).toBe(fresh);
   });
 
   it('a 401 expired refreshes and retries once; any other refusal drops the token and retries without it', async () => {
@@ -129,17 +133,18 @@ describe('JoryioSDK - storefront identity token', () => {
 
   it('carries the init token on the visitor\'s requests and drops it on reset()', async () => {
     const calls = installFetch();
+    const storeToken = sfToken('jry_vis_STORE');
     const sdk = new JoryioSDK({
       ...BASE_CONFIG,
       trackSessionStart: false,
       anonymousId: 'jry_vis_STORE',
-      storefrontIdentityToken: sfToken('jry_vis_STORE'),
+      storefrontIdentityToken: storeToken,
     } as any);
     sdk.track('Before reset');
     await sdk.flush();
     const before = calls.filter((c) => c.path.endsWith('/v1/track/batch'));
     expect(before.length).toBeGreaterThan(0);
-    expect(before[0].init.headers[SDK_AUTH_HEADER]).toBe(sfToken('jry_vis_STORE'));
+    expect(before[0].init.headers[SDK_AUTH_HEADER]).toBe(storeToken);
 
     await sdk.reset();
     sdk.track('After reset');

@@ -5,6 +5,9 @@
 
 import { IN_APP_GAME_SCRIPT } from './inapp-game-script';
 import { IN_APP_COUNTDOWN_SCRIPT } from './inapp-countdown-script';
+import { pageCart } from './cart-value';
+import { automatedBrowserSignal } from './automation';
+import { applyPageCartToDocument, cartProgressBars } from './progress-bar';
 import {
   hasPageTargeting,
   isPageTrigger,
@@ -140,6 +143,11 @@ export interface InAppCampaign {
          * frame where its scripts run; otherwise under the nonce CSP.
          */
         customCode?: boolean;
+        /**
+         * "Tapping outside closes it", sent for `modal` and `fullscreen`.
+         * Absent means true, as for native content.
+         */
+        backdropDismissible?: boolean;
       }
     | {
         kind: 'native';
@@ -196,6 +204,8 @@ export interface InAppTrigger {
   operator?: string;
   value?: any;
   delay?: number;
+  /** `event`: property conditions, all of which must hold (the editor's "Property conditions"). */
+  conditions?: Array<{ property: string; operator: string; value?: any }>;
 }
 
 export interface InAppMessage {
@@ -223,7 +233,7 @@ export interface InAppSyncResponse {
  */
 export interface DisplayOptions extends InAppDisplayOptions {
   container?: HTMLElement;
-  closeButton?: boolean;
+  // `closeButton` (deprecated, ignored - D627) comes from InAppDisplayOptions.
   backdropClose?: boolean;
   animationDuration?: number;
   onDisplay?: (message: InAppMessage) => void;
@@ -551,6 +561,8 @@ export class InAppMessagingManager {
   private pageListeners: Array<[any, string, () => void]> = [];
   // Per-campaign content iframe (so we can auto-size + clean it up).
   private iframes: Map<string, HTMLIFrameElement> = new Map();
+  /** The page cart subscription (progress bars): taken once the first cart bar shows. */
+  private pageCartOff: (() => void) | null = null;
   /**
    * maxWidth of each displayed content-sized (modal / slideup) HTML message.
    * Their frame width is derived from it and the host viewport, and re-derived
@@ -683,6 +695,12 @@ export class InAppMessagingManager {
   /** Set from SDK init (allowCustomScriptsInAppMessages). */
   setAllowCustomScriptsInAppMessages(value: boolean): void {
     this.allowCustomScriptsInAppMessages = value;
+  }
+
+  /** Set from SDK init (inApp.showToAutomatedBrowsers): show messages to automated browsers too. */
+  private showToAutomatedBrowsers = false;
+  setShowToAutomatedBrowsers(value: boolean): void {
+    this.showToAutomatedBrowsers = value;
   }
   private bridge: InAppBridge | null = null;
   private auth: InAppAuthProvider | null = null;
@@ -1681,6 +1699,14 @@ export class InAppMessagingManager {
 
     if (!campaign.content) return 'the payload carries no `content`';
 
+    // Every in-app message is an overlay over the page, and none is shown to
+    // an automated browser (automation.ts) - a headless or test-driven
+    // browser, a crawler, an AI agent. Skipped like any refusal here: no
+    // impression, no cap spent. Placements, page edits and cards never pass
+    // through here and are unaffected.
+    const automated = this.showToAutomatedBrowsers ? null : automatedBrowserSignal();
+    if (automated) return `automated_browser (${automated}; inApp.showToAutomatedBrowsers shows it)`;
+
     // Rendered as DOM by this SDK's own views - no interpreter, no opt-in
     // needed, and no HTML expected.
     if (kind === 'native') return null;
@@ -1715,7 +1741,8 @@ export class InAppMessagingManager {
     //  - defaultPosition: where a message whose type has no placement of its
     //    own (`custom`) sits - modal/banner/slideup/fullscreen keep theirs;
     //  - defaultAnimation: how every message enters (fade, slide or none);
-    //  - backdropColor / closeButtonColor / zIndex: as named.
+    //  - backdropColor / zIndex: as named; closeButtonColor colours the ✕ of
+    //    a native message (an HTML message has no SDK ✕, D627).
     const position = BUILT_IN_POSITIONS.has(campaign.type)
       ? null
       : (['top', 'center', 'bottom'] as const).find((p) => p === this.displayOptions.defaultPosition) || 'center';
@@ -2205,6 +2232,10 @@ export class InAppMessagingManager {
         if (frameLoads > 1 || !onSrcdoc) {
           this.logger.warn(`In-app message ${campaign.id} tried to navigate its frame; it has been closed`);
           this.dismiss(campaign.id, 'navigation_blocked').catch(() => undefined);
+        } else if (!customCode) {
+          // "Cart value" progress bars: the page's own cart value when it is
+          // fresher than the server's (progress-bar.ts, cart-value.ts).
+          this.progressBarsShown(iframe);
         }
       });
       iframe.setAttribute('title', campaign.name || 'Message');
@@ -2248,19 +2279,17 @@ export class InAppMessagingManager {
         this.bridge?.preparePushPermission?.();
       }
 
-      // Add close button if enabled (native draws its own inside the card)
-      if (this.displayOptions.closeButton !== false) {
-        const closeBtn = document.createElement('button');
-        closeBtn.className = 'joryio-inapp-close';
-        closeBtn.innerHTML = '&times;';
-        closeBtn.setAttribute('aria-label', 'Close');
-        closeBtn.onclick = async () => {
-          if (isDismissing) return;
-          isDismissing = true;
-          await this.dismiss(campaign.id, 'close_button').catch(() => {});
-        };
-        container.appendChild(closeBtn);
-      }
+      // No close button of the SDK's own on an HTML message (Joryio BACKLOG
+      // D627): its close control belongs to the design - the Close Button
+      // block or a button whose action is "Close this message"
+      // (`data-joryio-action="closeMessage"`, the bridge's 'bridge_close') -
+      // exactly as on iOS and Android, which never added one. This used to
+      // append an ✕ to every HTML message unless `displayOptions.closeButton`
+      // was false, so a design with its own Close Button showed two. A modal
+      // or full-screen message still closes on a backdrop click (below),
+      // unless the campaign's backdropDismissible is false (D626). Only
+      // the native card above draws an ✕, because there the campaign's
+      // `closeButton` asks for it.
     }
 
     // Add backdrop for modal/fullscreen
@@ -2270,9 +2299,10 @@ export class InAppMessagingManager {
       backdrop.className = 'joryio-inapp-backdrop';
       backdrop.id = `joryio-backdrop-${campaign.id}`;
 
-      const nativeBackdropDismissible =
-        campaign.content?.kind !== 'native' || campaign.content.backdropDismissible !== false;
-      if (this.displayOptions.backdropClose !== false && nativeBackdropDismissible) {
+      // The message's "Tapping outside closes it" - HTML and native alike,
+      // absent = on - and the host's displayOptions.backdropClose.
+      const backdropDismissible = campaign.content?.backdropDismissible !== false;
+      if (this.displayOptions.backdropClose !== false && backdropDismissible) {
         backdrop.onclick = async () => {
           if (isDismissing) return;
           isDismissing = true;
@@ -2409,6 +2439,32 @@ export class InAppMessagingManager {
       clearTimeout(this.viewportTimer);
       this.viewportTimer = undefined;
     }
+  }
+
+  /**
+   * A message with a "Cart value" progress bar is on screen: draw it with the
+   * page's cart value when that is fresher, start following the store's cart
+   * (once per page), and re-draw every shown bar when the value changes.
+   */
+  private progressBarsShown(iframe: HTMLIFrameElement): void {
+    let doc: Document | null = null;
+    try {
+      doc = iframe.contentDocument;
+    } catch {
+      return;
+    }
+    if (!cartProgressBars(doc).length) return;
+    applyPageCartToDocument(doc, pageCart.get());
+    if (this.pageCartOff) return;
+    this.pageCartOff = pageCart.subscribe((cart) => {
+      this.iframes.forEach((f) => {
+        try {
+          applyPageCartToDocument(f.contentDocument, cart);
+        } catch {
+          /* a frame that went away */
+        }
+      });
+    });
   }
 
   /**
@@ -3192,27 +3248,67 @@ export function buildInAppSrcdoc(
  * operator does not match - failing closed.
  */
 export function inAppTriggerFilterMatches(trigger: InAppTrigger, properties?: Record<string, any>): boolean {
+  // The editor's property conditions ("add_to_cart where cart_value >= 150"): ALL must hold.
+  if (Array.isArray(trigger.conditions)) {
+    for (const c of trigger.conditions) {
+      if (!c || typeof c.property !== 'string' || !c.property) continue;
+      if (!inAppConditionHolds(c.operator, readProperty(properties, c.property), c.value)) return false;
+    }
+  }
   if (!trigger.attribute) return true;
-  const actual = properties?.[trigger.attribute];
-  const expected = trigger.value;
-  switch (trigger.operator) {
+  return inAppConditionHolds(trigger.operator, properties?.[trigger.attribute], trigger.value);
+}
+
+/** A property by name, or by a dotted path for a nested one (`cart.total`). */
+function readProperty(properties: Record<string, any> | undefined, path: string): unknown {
+  if (!properties) return undefined;
+  if (path in properties) return properties[path];
+  let cur: any = properties;
+  for (const part of path.split('.')) {
+    if (cur === null || typeof cur !== 'object') return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
+const isNumeric = (v: unknown): boolean => (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)));
+
+/**
+ * One condition. Numbers compare as numbers (a "150" from a form field equals 150);
+ * an unknown operator does NOT match (fail closed). The same operators as the
+ * server's trigger union (campaign.entity.ts) and the editor's
+ * (EventPropertyConditions.tsx).
+ */
+export function inAppConditionHolds(operator: string | undefined, actual: unknown, expected: unknown): boolean {
+  const present = actual !== undefined && actual !== null;
+  const same = () => (isNumeric(actual) && isNumeric(expected) ? Number(actual) === Number(expected) : actual === expected);
+  const cmp = (f: (a: number, b: number) => boolean) => present && isNumeric(actual) && isNumeric(expected) && f(Number(actual), Number(expected));
+  switch (operator) {
     case undefined:
     case 'equals':
     case 'eq':
-      return actual === expected;
+      return same();
     case 'not_equals':
     case 'neq':
-      return actual !== expected;
+      return !same();
     case 'greater_than':
     case 'gt':
-      return Number(actual) > Number(expected);
+      return cmp((a, b) => a > b);
+    case 'gte':
+      return cmp((a, b) => a >= b);
     case 'less_than':
     case 'lt':
-      return Number(actual) < Number(expected);
+      return cmp((a, b) => a < b);
+    case 'lte':
+      return cmp((a, b) => a <= b);
     case 'contains':
       return String(actual ?? '').includes(String(expected));
+    case 'not_contains':
+      return !String(actual ?? '').includes(String(expected));
     case 'exists':
-      return actual !== undefined && actual !== null;
+      return present;
+    case 'not_exists':
+      return !present;
     default:
       return false;
   }

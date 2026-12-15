@@ -44,6 +44,8 @@ const isText = (v: unknown): v is string => typeof v === 'string' && v.trim().le
 const isFiniteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 /** A finite number, or undefined - never NaN or Infinity on the wire. */
 const finiteOrUndefined = (v: unknown): number | undefined => (isFiniteNumber(v) ? v : undefined);
+/** At most this many `items` / `product_ids` on one event (the server caps at the same 50). */
+const ITEMS_MAX = 50;
 
 /**
  * E-Commerce tracking helper class
@@ -135,8 +137,53 @@ export class EcommerceTracker {
     return items.filter((item) => item && typeof item === 'object');
   }
 
-  private itemCount(items: EcommerceCartItem[]): number {
-    return items.reduce((sum, item) => sum + (isFiniteNumber(item.quantity) ? item.quantity : 0), 0);
+  /**
+   * The lines of a cart or order event in the ONE ecommerce shape every Joryio
+   * sender writes (the server's common/events/order-completed-items.ts):
+   * `items` (product_id, name, price, quantity, category, brand, variant_id,
+   * sku - only keys with a value), `product_ids` (distinct, as strings),
+   * `itemCount` (every line's quantity), and `items_truncated: true` past
+   * ITEMS_MAX lines. Used by Cart Viewed, Cart Updated, Checkout Started and
+   * Order Completed alike.
+   */
+  private lines(items: EcommerceCartItem[]): Record<string, unknown> {
+    const itemCount = items.reduce((sum, item) => sum + (isFiniteNumber(item.quantity) ? item.quantity : 0), 0);
+    const ids: string[] = [];
+    let distinct = 0;
+    const seen = new Set<string>();
+    for (const item of items) {
+      const id = item.productId === undefined || item.productId === null ? '' : String(item.productId);
+      if (id === '' || seen.has(id)) continue;
+      seen.add(id);
+      distinct += 1;
+      if (ids.length < ITEMS_MAX) ids.push(id);
+    }
+    const kept = items.slice(0, ITEMS_MAX).map((item) => ({
+      product_id: item.productId,
+      name: item.name,
+      price: item.price,
+      quantity: item.quantity,
+      category: item.category,
+      brand: item.brand,
+      variant_id: item.variantId,
+      sku: item.sku,
+    }));
+    return {
+      items: kept,
+      product_ids: ids,
+      itemCount,
+      ...(items.length > kept.length || distinct > ids.length ? { items_truncated: true } : {}),
+    };
+  }
+
+  /**
+   * `coupon_codes` / `coupon_count`: the order's code as the server's match
+   * key (trimmed, lower-cased - order-coupons.ts couponKey), so "coupon_codes
+   * contains summer10" matches an SDK order and a store order alike.
+   */
+  private coupons(coupon: string | undefined): { coupon_codes: string[]; coupon_count: number } {
+    const key = typeof coupon === 'string' ? coupon.trim().slice(0, 255).toLowerCase() : '';
+    return key ? { coupon_codes: [key], coupon_count: 1 } : { coupon_codes: [], coupon_count: 0 };
   }
 
   /**
@@ -236,15 +283,7 @@ export class EcommerceTracker {
     this.guard('cartViewed', this.cartProblem(items, cartValue), () => {
       const valid = this.validItems(items);
       this.sdk.track('Cart Viewed', {
-        items: valid.map((item) => ({
-          product_id: item.productId,
-          name: item.name,
-          price: item.price,
-          quantity: item.quantity,
-          variant_id: item.variantId,
-          sku: item.sku,
-        })),
-        item_count: this.itemCount(valid),
+        ...this.lines(valid),
         cart_value: finiteOrUndefined(cartValue),
         currency: this.config.currency,
       });
@@ -255,15 +294,7 @@ export class EcommerceTracker {
     this.guard('updateCart', this.cartProblem(items, cartValue), () => {
       const valid = this.validItems(items);
       this.sdk.track('Cart Updated', {
-        items: valid.map((item) => ({
-          product_id: item.productId,
-          name: item.name,
-          price: item.price,
-          quantity: item.quantity,
-          variant_id: item.variantId,
-          sku: item.sku,
-        })),
-        item_count: this.itemCount(valid),
+        ...this.lines(valid),
         cart_value: finiteOrUndefined(cartValue),
         currency: this.config.currency,
       });
@@ -277,15 +308,7 @@ export class EcommerceTracker {
     this.guard('startCheckout', this.cartProblem(items, cartValue), () => {
       const valid = this.validItems(items);
       this.sdk.track('Checkout Started', {
-        items: valid.map((item) => ({
-          product_id: item.productId,
-          name: item.name,
-          price: item.price,
-          quantity: item.quantity,
-          variant_id: item.variantId,
-          sku: item.sku,
-        })),
-        item_count: this.itemCount(valid),
+        ...this.lines(valid),
         value: finiteOrUndefined(cartValue),
         currency: this.config.currency,
         ...(properties && typeof properties === 'object' ? properties : {}),
@@ -332,23 +355,15 @@ export class EcommerceTracker {
         //
         // Not a crash, not a warning: a $0 order that looks like an order.
         orderId: order.orderId,
-        items: items.map((item) => ({
-          product_id: item.productId,
-          name: item.name,
-          price: item.price,
-          quantity: item.quantity,
-          category: item.category,
-          brand: item.brand,
-          variant_id: item.variantId,
-          sku: item.sku,
-        })),
-        item_count: this.itemCount(items),
+        // items / product_ids / itemCount (/ items_truncated): the one line
+        // shape every sender uses (this.lines).
+        ...this.lines(items),
         total: order.value,
         currency: order.currency || this.config.currency,
         shipping: finiteOrUndefined(order.shipping),
         tax: finiteOrUndefined(order.tax),
         discount: finiteOrUndefined(order.discount),
-        coupon: order.coupon,
+        ...this.coupons(order.coupon),
       });
     });
   }

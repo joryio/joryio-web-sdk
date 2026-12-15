@@ -2,7 +2,7 @@
  * SDK Configuration Types and Defaults
  */
 
-export const SDK_VERSION = '1.5.0-beta.2'; // keep in sync with package.json (sdk-version-parity.spec.ts pins it)
+export const SDK_VERSION = '1.5.0-beta.4'; // keep in sync with package.json (sdk-version-parity.spec.ts pins it)
 
 /**
  * Sent on EVERY request to the API, so the dashboard can show which SDK
@@ -68,8 +68,19 @@ export interface InAppDisplayOptions {
   defaultAnimation?: 'fade' | 'slide' | 'none';
   /** Colour of the dim layer behind modal and full-screen messages. Default `'rgba(0, 0, 0, 0.5)'`. */
   backdropColor?: string;
-  /** Colour of the close button. Default: the message's own text colour. */
+  /**
+   * Colour of the ✕ on a native (App style) message. Default: the message's
+   * own text colour. An HTML message (Drag & drop or HTML) has no SDK ✕ - its
+   * close control is part of its design - so this does not apply to it.
+   */
   closeButtonColor?: string;
+  /**
+   * @deprecated Accepted and ignored since 1.5.0-beta.3. The SDK adds no close
+   * button to HTML in-app messages any more (as on iOS and Android): their
+   * close control is part of the design - the Close Button block, or a button
+   * with `data-joryio-action="closeMessage"`. Logs a warning in debug mode.
+   */
+  closeButton?: boolean;
   /** Stacking order of messages (the backdrop sits one below). Default `999999`. */
   zIndex?: number;
 }
@@ -137,6 +148,17 @@ export interface InAppOptions {
    * storage. Every other message keeps the nonce CSP (no author script).
    */
   allowCustomScriptsInAppMessages?: boolean;
+
+  /**
+   * Show in-app messages to automated browsers too. Off by default: a
+   * browser under automation (`navigator.webdriver`, a headless build), a
+   * crawler or an AI assistant's browser gets no in-app message - every one
+   * is an overlay that would block it, and its impressions would not be a
+   * person's. Set it in your own end-to-end tests (Playwright, Selenium,
+   * Puppeteer, Cypress) to see messages there. Placements, page edits and
+   * content cards are shown to automated browsers either way.
+   */
+  showToAutomatedBrowsers?: boolean;
 
   /**
    * Fill every `<div data-joryio-placement="key">` on the page (and those added
@@ -383,6 +405,7 @@ export interface UserTraits {
 const NESTED_CONFIG_KEYS: Record<string, string> = {
   allowHtmlJsInAppMessages: 'inApp',
   allowCustomScriptsInAppMessages: 'inApp',
+  showToAutomatedBrowsers: 'inApp',
   evaluationMode: 'inApp',
   syncInterval: 'inApp',
   displayOptions: 'inApp',
@@ -438,6 +461,7 @@ export function resolveConfig(config: InitConfig): ResolvedConfig {
     },
     allowHtmlJsInAppMessages: config.inApp?.allowHtmlJsInAppMessages === true,
     allowCustomScriptsInAppMessages: config.inApp?.allowCustomScriptsInAppMessages === true,
+    showToAutomatedBrowsers: config.inApp?.showToAutomatedBrowsers === true,
     autoMountPlacements: config.inApp?.autoMountPlacements !== false,
     onMessageDisplay: config.inApp?.onMessageDisplay || (() => {}),
     onMessageClick: config.inApp?.onMessageClick || (() => {}),

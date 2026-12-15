@@ -44,6 +44,7 @@ import { WriteOutbox, OutboxEntry, OUTBOX_KEY } from './outbox';
 import { valueProblem, withoutUnsendableValues } from './values';
 import { resetToRefusal, rememberSignedInAnonymousId, SIGNED_IN_ANONYMOUS_IDS_KEY } from './reset-to';
 import { consumeClickIdentityTokenFromLocation, readClickIdentityToken, withoutClickIdentityToken } from './click-identity';
+import { pageCart } from './cart-value';
 
 /**
  * The visitor's own opt-out, persisted so it survives a reload. It used to
@@ -123,6 +124,16 @@ export const PRE_INIT_BASELINE = new WeakMap<object, { optedOut: boolean; consen
  * that decision came after the callback).
  */
 export type DataGateReason = 'optedOut' | 'denied' | 'purged';
+
+/** track()'s third argument. */
+export interface TrackOptions {
+  /**
+   * The event was already recorded elsewhere (a store plugin sent it
+   * server-side): show it to this page - triggers, listeners, the cart value -
+   * and never send it. Put the recorded event's id in the `event_id` property.
+   */
+  recorded?: boolean;
+}
 
 /**
  * Run `run` with the SDK's data calls dropped (rule 83): the snippet replays
@@ -284,6 +295,13 @@ function takeRefusedDecisions(): PreInitDecision[] {
 export class JoryioSDK {
   private static instance: JoryioSDK | null = null;
 
+  /**
+   * This SDK takes `track(name, props, { recorded: true })`. The store
+   * plugins' page mirrors check it before mirroring: an older SDK would
+   * ignore the option and send the copy.
+   */
+  readonly recordedEvents = true;
+
   private config!: ResolvedConfig;
   private logger!: Logger;
   private storage!: StorageManager;
@@ -421,6 +439,17 @@ export class JoryioSDK {
     this.logger = new Logger(this.config.loggingEnabled, this.config.logLevel);
 
     this.logger.info(`Initializing Joryio SDK v${SDK_VERSION}`);
+
+    // `inApp.displayOptions.closeButton` (deprecated, D627) only ever switched
+    // off the ✕ the SDK added to HTML messages, which it no longer adds. It is
+    // accepted and ignored; say so once, in debug mode, so a site that set it
+    // is not left wondering why it does nothing.
+    if (config?.inApp?.displayOptions?.closeButton !== undefined) {
+      this.logger.warn(
+        'inApp.displayOptions.closeButton is deprecated and ignored: the SDK adds no close button to HTML in-app messages - ' +
+          'their close control is part of the design (the Close Button block, or data-joryio-action="closeMessage").',
+      );
+    }
 
     // Initialize core components
     // Memory only for a refused key (D619): nothing is written to localStorage.
@@ -562,7 +591,9 @@ export class JoryioSDK {
       this.logger,
       this.storage,
       {
-        closeButton: true,
+        // No `closeButton`: the SDK adds no ✕ to an HTML message any more
+        // (D627) - its close control is part of the design, as on iOS and
+        // Android. A native message's ✕ follows the campaign's `closeButton`.
         backdropClose: true,
         // The RESOLVED displayOptions, which used to be dropped here: config.ts
         // resolves zIndex / backdropColor / closeButtonColor / defaultPosition /
@@ -613,6 +644,7 @@ export class JoryioSDK {
     // false, so every HTML campaign is refused with no way to opt in.
     this.inapp.setAllowHtmlJsInAppMessages(this.config.inApp.allowHtmlJsInAppMessages);
     this.inapp.setAllowCustomScriptsInAppMessages(this.config.inApp.allowCustomScriptsInAppMessages);
+    this.inapp.setShowToAutomatedBrowsers(this.config.inApp.showToAutomatedBrowsers);
 
     // Page context (D444 Phase 4): one tracker for overlays, placements and page edits.
     this.pageContext = new PageContextTracker(this.config.pageContext);
@@ -1877,9 +1909,17 @@ export class JoryioSDK {
   }
 
   /**
-   * Track an event
+   * Track an event.
+   *
+   * `options.recorded: true` - the event was already RECORDED elsewhere (a
+   * store plugin sent it server-side) and is only being shown to this page:
+   * it fires in-app / on-site `event` triggers (with their property
+   * conditions), page listeners and the page's cart value, exactly like a
+   * tracked event, but it is never queued or sent. Pass the server-side
+   * event's id as the `event_id` property: if a copy ever reaches the server
+   * anyway, ingest drops it as a duplicate.
    */
-  track(eventName: string, properties?: Record<string, any>): void {
+  track(eventName: string, properties?: Record<string, any>, options?: TrackOptions): void {
     if (!this.isInitialized) {
       this.logger.error('SDK not initialized');
       return;
@@ -1897,6 +1937,11 @@ export class JoryioSDK {
     // whitespace-only name is accepted there, so it is not refused here.
     if (typeof eventName !== 'string' || eventName.length < 1 || eventName.length > MAX_NAME_LENGTH) {
       this.logger.error(`track() needs an event name of 1-${MAX_NAME_LENGTH} characters; event dropped`);
+      return;
+    }
+
+    if (options?.recorded === true) {
+      this.showRecordedEvent(eventName, properties);
       return;
     }
 
@@ -1992,6 +2037,8 @@ export class JoryioSDK {
       // whether or not it triggers a message, and a throwing display path must
       // not lose the event. Triggering is a display decision, not a substitute
       // for analytics.
+      // The page's cart value (progress bars): before the triggers, so a message it shows draws the new value.
+      pageCart.noteEvent(eventName, eventProperties);
       if (this.canSend()) {
         try {
           this.inapp?.onEventTracked(eventName, eventProperties);
@@ -2022,6 +2069,25 @@ export class JoryioSDK {
     } catch (error) {
       // Never throw into the host page.
       this.logger.error('track() failed:', error);
+    }
+  }
+
+  /**
+   * A recorded event (`track(name, props, { recorded: true })`): what a
+   * tracked event does on the page - the page's cart value, in-app and
+   * placement `event` triggers - and nothing else: no queue, no network, no
+   * session activity, no Show when re-check (that asks the server, which
+   * has the event from its recorder).
+   */
+  private showRecordedEvent(eventName: string, properties?: Record<string, any>): void {
+    try {
+      const props: Record<string, any> = properties && typeof properties === 'object' && !Array.isArray(properties) ? { ...properties } : {};
+      pageCart.noteEvent(eventName, props);
+      if (!this.canSend()) return;
+      this.inapp?.onEventTracked(eventName, props);
+      this.placements?.onEventTracked(eventName, props);
+    } catch (error) {
+      this.logger.error('A recorded event failed on the page:', error);
     }
   }
 

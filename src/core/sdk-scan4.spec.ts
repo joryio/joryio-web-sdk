@@ -242,7 +242,7 @@ describe('#4 / item 42: e-commerce helpers never throw and never send an empty o
     sdk.ecommerce().purchase({ orderId: 'o1', value: 20, items: [null as any, { productId: 'p', name: 'P', price: 20, quantity: 1 }] });
     const [event] = (sdk as any).queue.getQueuedEvents();
     expect(event.type).toBe('Order Completed');
-    expect(event.properties).toEqual(expect.objectContaining({ orderId: 'o1', total: 20, item_count: 1 }));
+    expect(event.properties).toEqual(expect.objectContaining({ orderId: 'o1', total: 20, itemCount: 1, product_ids: expect.any(Array) }));
     expect(event.properties.items).toHaveLength(1);
   });
 });

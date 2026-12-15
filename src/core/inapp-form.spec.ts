@@ -77,6 +77,9 @@ function runBootstrap(srcdoc: string, host: Record<string, any>) {
     addEventListener: (type: string, fn: (e: any) => void) => {
       (listeners[type] ||= []).push(fn);
     },
+    // The countdown runtime (inapp-countdown-script.ts, D613) looks for
+    // countdown blocks at start-up; this message has none.
+    querySelectorAll: () => [],
     createElement: (tag: string) => {
       const attrs: Record<string, string> = {};
       return { tagName: tag.toUpperCase(), attrs, textContent: '', className: '', setAttribute: (k: string, v: string) => (attrs[k] = v) };

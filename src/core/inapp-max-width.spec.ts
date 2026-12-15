@@ -200,7 +200,8 @@ describe('the srcdoc measures height at the given width', () => {
       documentElement: { className: '', scrollWidth: 680, scrollHeight: 600 },
       body: { scrollWidth: 680, scrollHeight: 180, getBoundingClientRect: () => ({ height: 179.5 }) },
       addEventListener() {},
-      // The bootstrap's countdown runtime looks for countdown blocks; none here.
+      // The countdown runtime (inapp-countdown-script.ts, D613) looks for
+      // countdown blocks at start-up; this message has none.
       querySelectorAll: () => [],
     };
     const window: any = { innerWidth: 680, addEventListener() {} };

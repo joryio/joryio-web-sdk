@@ -464,6 +464,14 @@ describe('placements: drawing and viewability', () => {
     expect(el.getAttribute('data-joryio-placement-state')).toBe('filled');
   });
 
+  it('an automated browser (navigator.webdriver) still gets inline content: only in-app overlays are withheld from it', async () => {
+    (globalThis as any).navigator = { language: 'he-IL', webdriver: true, userAgent: 'HeadlessChrome/131.0.0.0' };
+    const m = make();
+    const el = await insert(m);
+    expect(card(el)).toBeTruthy();
+    expect(el.getAttribute('data-joryio-placement-state')).toBe('filled');
+  });
+
   it(`reports in_app.displayed once ${PLACEMENT_VIEWABLE_FRACTION * 100}% was in view for ${IN_APP_DISPLAY_DWELL_MS} ms`, async () => {
     const m = make();
     const el = await insert(m);

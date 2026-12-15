@@ -192,7 +192,7 @@ A value JSON cannot carry - `NaN`, `Infinity`, a `BigInt`, a function, an object
 | `displayOptions.defaultPosition` | `string` | `'center'` | `'top'`, `'center'` or `'bottom'`: where a `custom`-type message sits. Modal, banner, slide-up and full-screen messages keep their own placement |
 | `displayOptions.defaultAnimation` | `string` | `'fade'` | `'fade'`, `'slide'` or `'none'`: how messages enter. Skipped when the visitor's system asks for reduced motion |
 | `displayOptions.backdropColor` | `string` | `'rgba(0, 0, 0, 0.5)'` | Colour of the dim layer behind modal and full-screen messages |
-| `displayOptions.closeButtonColor` | `string` | the message's text colour | Colour of the close button |
+| `displayOptions.closeButtonColor` | `string` | the message's text colour | Colour of the ✕ on a native (App style) message. An HTML message (Drag & drop or HTML) has no SDK ✕: its close control is part of its design - the Close Button block, or a button with `data-joryio-action="closeMessage"` |
 | `displayOptions.zIndex` | `number` | `999999` | Stacking order of messages (the backdrop sits one below) |
 | `onMessageDisplay` / `onMessageClick` / `onMessageDismiss` | `function` | - | Callbacks for each lifecycle step. A callback that throws is logged and ignored; the SDK's own bookkeeping carries on |
 
